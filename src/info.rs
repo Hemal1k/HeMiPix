@@ -8,7 +8,9 @@ use std::path::Path;
 /// The Exif block (TIFF bytes) of the photo, ready for the JPG; None when it has none (or it cannot be cleaned).
 pub fn read(src: &Path, remove_gps: bool) -> Option<Vec<u8>> {
     let file = std::fs::File::open(src).ok()?;
-    let info = exif::Reader::new().read_from_container(&mut std::io::BufReader::new(file)).ok()?;
+    let info = exif::Reader::new()
+        .read_from_container(&mut std::io::BufReader::new(file))
+        .ok()?;
     let mut tiff = info.buf().to_vec();
     // the location must really be gone when asked, and the thumbnail of the original always: if the block cannot be
     // patched, it is left out entirely
@@ -48,15 +50,27 @@ struct Tiff<'a> {
 impl Tiff<'_> {
     fn u16(&self, at: usize) -> Option<u16> {
         let s = self.b.get(at..at + 2)?;
-        Some(if self.le { u16::from_le_bytes([s[0], s[1]]) } else { u16::from_be_bytes([s[0], s[1]]) })
+        Some(if self.le {
+            u16::from_le_bytes([s[0], s[1]])
+        } else {
+            u16::from_be_bytes([s[0], s[1]])
+        })
     }
     fn u32(&self, at: usize) -> Option<u32> {
         let s = self.b.get(at..at + 4)?;
         let a = [s[0], s[1], s[2], s[3]];
-        Some(if self.le { u32::from_le_bytes(a) } else { u32::from_be_bytes(a) })
+        Some(if self.le {
+            u32::from_le_bytes(a)
+        } else {
+            u32::from_be_bytes(a)
+        })
     }
     fn set_u16(&mut self, at: usize, v: u16) -> Option<()> {
-        let bytes = if self.le { v.to_le_bytes() } else { v.to_be_bytes() };
+        let bytes = if self.le {
+            v.to_le_bytes()
+        } else {
+            v.to_be_bytes()
+        };
         self.b.get_mut(at..at + 2)?.copy_from_slice(&bytes);
         Some(())
     }
@@ -104,11 +118,15 @@ fn remove_thumbnail(t: &mut Tiff, next_at: usize) -> Option<()> {
         if next == 0 {
             break;
         }
-        let Some(n) = t.u16(next).map(usize::from) else { break };
+        let Some(n) = t.u16(next).map(usize::from) else {
+            break;
+        };
         let (mut jpeg_at, mut jpeg_len, mut strip_at, mut strip_len) = (None, None, None, None);
         for k in 0..n {
             let e = next + 2 + k * 12;
-            let (Some(tag), Some(typ), Some(count)) = (t.u16(e), t.u16(e + 2), t.u32(e + 4)) else { break };
+            let (Some(tag), Some(typ), Some(count)) = (t.u16(e), t.u16(e + 2), t.u32(e + 4)) else {
+                break;
+            };
             match tag {
                 0x0201 => jpeg_at = single_value(t, e),
                 0x0202 => jpeg_len = single_value(t, e),
@@ -246,15 +264,24 @@ mod tests {
             let mut b = with_thumbnail();
             patch(&mut b, remove_gps).unwrap();
             // the thumbnail and IFD1 are zeroed, nothing points to them
-            assert!(b[80..116].iter().all(|&x| x == 0), "remove_gps {remove_gps}");
+            assert!(
+                b[80..116].iter().all(|&x| x == 0),
+                "remove_gps {remove_gps}"
+            );
             let next_at = if remove_gps { 22 } else { 34 };
             assert_eq!(&b[next_at..next_at + 4], &[0, 0, 0, 0]);
             // still a valid Exif block: upright, the location as asked, no field of the thumbnail
             let info = exif::Reader::new().read_raw(b).unwrap();
             assert!(info.fields().all(|f| f.ifd_num == exif::In::PRIMARY));
-            let o = info.get_field(exif::Tag::Orientation, exif::In::PRIMARY).and_then(|f| f.value.get_uint(0));
+            let o = info
+                .get_field(exif::Tag::Orientation, exif::In::PRIMARY)
+                .and_then(|f| f.value.get_uint(0));
             assert_eq!(o, Some(1));
-            assert_eq!(info.get_field(exif::Tag::GPSLatitude, exif::In::PRIMARY).is_some(), !remove_gps);
+            assert_eq!(
+                info.get_field(exif::Tag::GPSLatitude, exif::In::PRIMARY)
+                    .is_some(),
+                !remove_gps
+            );
         }
     }
 

@@ -12,13 +12,20 @@ pub struct Look {
 }
 
 fn file() -> Option<PathBuf> {
-    Some(PathBuf::from(std::env::var_os("APPDATA")?).join("HeMi").join("HeMiPix").join("appearance.ini"))
+    Some(
+        PathBuf::from(std::env::var_os("APPDATA")?)
+            .join("HeMi")
+            .join("HeMiPix")
+            .join("appearance.ini"),
+    )
 }
 
 impl Look {
     pub fn load() -> Look {
         let mut l = Look::default();
-        let Some(text) = file().and_then(|f| std::fs::read_to_string(f).ok()) else { return l };
+        let Some(text) = file().and_then(|f| std::fs::read_to_string(f).ok()) else {
+            return l;
+        };
         for line in text.lines() {
             match line.split_once('=') {
                 Some(("Theme", v)) => l.theme = v.trim().parse::<u8>().unwrap_or(0).min(2),
@@ -31,7 +38,10 @@ impl Look {
 
     pub fn save(&self) -> std::io::Result<()> {
         match file() {
-            Some(f) => crate::settings::write_atomic(&f, &format!("Theme={}\nLanguage={}\n", self.theme, self.language)),
+            Some(f) => crate::settings::write_atomic(
+                &f,
+                &format!("Theme={}\nLanguage={}\n", self.theme, self.language),
+            ),
             None => Ok(()),
         }
     }

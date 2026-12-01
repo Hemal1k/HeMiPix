@@ -4,15 +4,20 @@
 
 use crate::convert::{self, CropRect, Done, Event, Fail, Format, Job, Preview};
 use crate::crop::{Editor, Ratio};
+use crate::deps::{self, Missing};
 use crate::i18n::{self, tr};
 use crate::settings::{Existing, Output, Settings};
 use crate::theme::{self, Palette, glyph};
-use crate::deps::{self, Missing};
-use crate::widgets::{Btn, CARD_RADIUS, Tone, card, checkbox, dropdown, glyph_box, info_bar, progress, row_layout, section, slider, toggle, two_lines};
-use eframe::egui::{self, Align, Align2, Id, LayerId, Layout, Margin, Order, RichText, Stroke, StrokeKind, vec2};
+use crate::widgets::{
+    Btn, CARD_RADIUS, Tone, card, checkbox, dropdown, glyph_box, info_bar, progress, row_layout,
+    section, slider, toast, toggle, two_lines,
+};
+use eframe::egui::{
+    self, Align, Align2, Id, LayerId, Layout, Margin, Order, RichText, Stroke, StrokeKind, vec2,
+};
 use raw_window_handle::{
-    DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle, WindowHandle,
-    WindowsDisplayHandle,
+    DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, RawDisplayHandle,
+    RawWindowHandle, WindowHandle, WindowsDisplayHandle,
 };
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -71,6 +76,7 @@ enum Action {
     OpenOutput,
     ShowFile(PathBuf),
     ToggleMenu,
+    ToggleClassic,
     ToggleLogging,
     OpenLog,
     OpenSettingsFolder,
@@ -110,6 +116,9 @@ pub struct HeMiPixApp {
     /// The theme and the language chosen in the settings.
     look: crate::look::Look,
     menu_on: bool,
+    /// Windows 11 with the full right-click menu of Windows 10 (for this user).
+    classic_on: bool,
+    win11: bool,
     about: bool,
     toast: Option<Toast>,
     /// Windows could not read a photo: the Store extensions are offered.
@@ -160,6 +169,8 @@ impl HeMiPixApp {
             hwnd,
             look,
             menu_on: crate::shell_menu::is_on(),
+            classic_on: crate::shell_menu::classic_is_on(),
+            win11: crate::sys::windows_11(),
             about: false,
             toast: None,
             no_codec: false,
@@ -195,14 +206,23 @@ impl HeMiPixApp {
         for f in found {
             if known.insert(key(&f)) {
                 let size = std::fs::metadata(&f).map(|m| m.len()).unwrap_or(0);
-                self.items.push(Item { src: f, size, state: State::Waiting, crop: None, last_out: None });
+                self.items.push(Item {
+                    src: f,
+                    size,
+                    state: State::Waiting,
+                    crop: None,
+                    last_out: None,
+                });
                 self.about = false;
             }
         }
     }
 
     fn pending(&self) -> usize {
-        self.items.iter().filter(|i| matches!(i.state, State::Waiting | State::Failed(_))).count()
+        self.items
+            .iter()
+            .filter(|i| matches!(i.state, State::Waiting | State::Failed(_)))
+            .count()
     }
 
     /// Where each waiting photo goes, by the settings; photos whose new file exists are skipped when asked.
@@ -218,18 +238,34 @@ impl HeMiPixApp {
             if let Some(prev) = item.last_out.clone().filter(|p| !taken.contains(&key(p))) {
                 taken.insert(key(&prev));
                 item.state = State::Waiting;
-                jobs.push(Job { id, src: item.src.clone(), dst: prev, crop: item.crop });
+                jobs.push(Job {
+                    id,
+                    src: item.src.clone(),
+                    dst: prev,
+                    crop: item.crop,
+                });
                 continue;
             }
             let dir = match self.s.output {
                 Output::Same => item.src.parent().map(Path::to_path_buf).unwrap_or_default(),
-                Output::Subfolder => item.src.parent().map(|d| d.join(self.s.format.label().to_uppercase())).unwrap_or_default(),
-                Output::Folder => self.s.folder.clone().ok_or(tr("Choose the folder for the new files.", "Vyber složku pro nové soubory."))?,
+                Output::Subfolder => item
+                    .src
+                    .parent()
+                    .map(|d| d.join(self.s.format.label().to_uppercase()))
+                    .unwrap_or_default(),
+                Output::Folder => self.s.folder.clone().ok_or(tr(
+                    "Choose the folder for the new files.",
+                    "Vyber složku pro nové soubory.",
+                ))?,
             };
             if !dir.is_dir() {
                 std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
             }
-            let stem = item.src.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "photo".into());
+            let stem = item
+                .src
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "photo".into());
             let ext = self.s.format.ext();
             let first = dir.join(format!("{stem}.{ext}"));
             let same = key(&first) == key(&item.src);
@@ -237,16 +273,28 @@ impl HeMiPixApp {
             let dst = match self.s.existing {
                 Existing::Replace if !same && !taken.contains(&key(&first)) => first,
                 Existing::Skip if first.exists() || taken.contains(&key(&first)) => {
-                    crate::log::write(&format!("Skipped {} – {} exists", item.src.display(), first.display()));
+                    crate::log::write(&format!(
+                        "Skipped {} – {} exists",
+                        item.src.display(),
+                        first.display()
+                    ));
                     item.state = State::Skipped;
                     continue;
                 }
                 _ if free(&first, &taken) && !same => first,
-                _ => (2..).map(|n| dir.join(format!("{stem} ({n}).{ext}"))).find(|p| free(p, &taken)).unwrap(),
+                _ => (2..)
+                    .map(|n| dir.join(format!("{stem} ({n}).{ext}")))
+                    .find(|p| free(p, &taken))
+                    .unwrap(),
             };
             taken.insert(key(&dst));
             item.state = State::Waiting;
-            jobs.push(Job { id, src: item.src.clone(), dst, crop: item.crop });
+            jobs.push(Job {
+                id,
+                src: item.src.clone(),
+                dst,
+                crop: item.crop,
+            });
         }
         Ok(jobs)
     }
@@ -257,14 +305,32 @@ impl HeMiPixApp {
             Err(e) => return self.toast(e, Tone::Critical),
         };
         if jobs.is_empty() {
-            return self.toast(tr("Nothing to convert – the files exist already.", "Není co převádět – soubory už existují."), Tone::Caution);
+            return self.toast(
+                tr(
+                    "Nothing to convert – the files exist already.",
+                    "Není co převádět – soubory už existují.",
+                ),
+                Tone::Caution,
+            );
         }
         self.save_settings();
-        let quality = if self.s.format.lossy() { format!(", quality {}", self.s.quality) } else { String::new() };
-        crate::log::write(&format!("Converting {} photo(s) to {}{quality}", jobs.len(), self.s.format.label()));
+        let quality = if self.s.format.lossy() {
+            format!(", quality {}", self.s.quality)
+        } else {
+            String::new()
+        };
+        crate::log::write(&format!(
+            "Converting {} photo(s) to {}{quality}",
+            jobs.len(),
+            self.s.format.label()
+        ));
         self.run_id += 1;
         let stop = Arc::new(AtomicBool::new(false));
-        self.run = Some(Run { stop: stop.clone(), total: jobs.len(), finished: 0 });
+        self.run = Some(Run {
+            stop: stop.clone(),
+            total: jobs.len(),
+            finished: 0,
+        });
         self.no_codec = false;
         let (tx, id) = (self.tx.clone(), self.run_id);
         let (inner_tx, inner_rx) = channel::<Event>();
@@ -277,7 +343,9 @@ impl HeMiPixApp {
             }
         });
         let wake = ctx.clone();
-        convert::run(jobs, self.s.options(), stop, inner_tx, move || wake.request_repaint());
+        convert::run(jobs, self.s.options(), stop, inner_tx, move || {
+            wake.request_repaint()
+        });
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
@@ -295,7 +363,9 @@ impl HeMiPixApp {
                         run.finished += 1;
                     }
                     let format = self.s.format.label();
-                    let Some(item) = self.items.get_mut(i) else { continue };
+                    let Some(item) = self.items.get_mut(i) else {
+                        continue;
+                    };
                     item.state = match r {
                         Ok(d) => {
                             crate::log::write(&format!(
@@ -311,9 +381,18 @@ impl HeMiPixApp {
                             State::Done(d)
                         }
                         Err(Fail::NoCodec) => {
-                            crate::log::write(&format!("Failed {}: no codec – Windows cannot read this photo", item.src.display()));
+                            crate::log::write(&format!(
+                                "Failed {}: no codec – Windows cannot read this photo",
+                                item.src.display()
+                            ));
                             self.no_codec = true;
-                            State::Failed(tr("Windows cannot read this photo.", "Windows tuhle fotku neumí přečíst.").into())
+                            State::Failed(
+                                tr(
+                                    "Windows cannot read this photo.",
+                                    "Windows tuhle fotku neumí přečíst.",
+                                )
+                                .into(),
+                            )
                         }
                         Err(Fail::Msg(m)) => {
                             crate::log::write(&format!("Failed {}: {m}", item.src.display()));
@@ -331,15 +410,36 @@ impl HeMiPixApp {
                             item.state = State::Waiting;
                         }
                     }
-                    let stopped = self.run.take().is_some_and(|r| r.stop.load(Ordering::Relaxed));
-                    let failed = self.items.iter().filter(|i| matches!(i.state, State::Failed(_))).count();
-                    let ok = self.items.iter().filter(|i| matches!(i.state, State::Done(_))).count();
-                    crate::log::write(&format!("{}: {ok} converted, {failed} failed", if stopped { "Stopped" } else { "Finished" }));
+                    let stopped = self
+                        .run
+                        .take()
+                        .is_some_and(|r| r.stop.load(Ordering::Relaxed));
+                    let failed = self
+                        .items
+                        .iter()
+                        .filter(|i| matches!(i.state, State::Failed(_)))
+                        .count();
+                    let ok = self
+                        .items
+                        .iter()
+                        .filter(|i| matches!(i.state, State::Done(_)))
+                        .count();
+                    crate::log::write(&format!(
+                        "{}: {ok} converted, {failed} failed",
+                        if stopped { "Stopped" } else { "Finished" }
+                    ));
                     if stopped {
                         self.toast(tr("Stopped.", "Zastaveno."), Tone::Caution);
                     } else if failed > 0 {
-                        let t = tr("{ok} converted, {bad} failed.", "Převedeno {ok}, nepovedlo se {bad}.");
-                        self.toast(t.replace("{ok}", &ok.to_string()).replace("{bad}", &failed.to_string()), Tone::Caution);
+                        let t = tr(
+                            "{ok} converted, {bad} failed.",
+                            "Převedeno {ok}, nepovedlo se {bad}.",
+                        );
+                        self.toast(
+                            t.replace("{ok}", &ok.to_string())
+                                .replace("{bad}", &failed.to_string()),
+                            Tone::Caution,
+                        );
                     } else {
                         self.toast(tr("All done.", "Hotovo."), Tone::Success);
                     }
@@ -352,7 +452,13 @@ impl HeMiPixApp {
                     self.deps_installing = false;
                     self.deps = None;
                     self.no_codec = false;
-                    self.toast(tr("The extensions are installed – HEIC works now.", "Rozšíření jsou nainstalovaná – HEIC teď funguje."), Tone::Success);
+                    self.toast(
+                        tr(
+                            "The extensions are installed – HEIC works now.",
+                            "Rozšíření jsou nainstalovaná – HEIC teď funguje.",
+                        ),
+                        Tone::Success,
+                    );
                 }
             } else if m.any() {
                 self.deps = Some(m);
@@ -371,7 +477,11 @@ impl HeMiPixApp {
                 Err(e) => ed.error = Some(e),
             }
         }
-        if self.toast.as_ref().is_some_and(|t| Instant::now() > t.until) {
+        if self
+            .toast
+            .as_ref()
+            .is_some_and(|t| Instant::now() > t.until)
+        {
             self.toast = None;
         }
     }
@@ -381,7 +491,11 @@ impl HeMiPixApp {
         if tone == Tone::Critical {
             crate::log::write(&format!("Error: {text}"));
         }
-        self.toast = Some(Toast { text, tone, until: Instant::now() + Duration::from_secs(6) });
+        self.toast = Some(Toast {
+            text,
+            tone,
+            until: Instant::now() + Duration::from_secs(6),
+        });
     }
 
     /// Saves the settings; when that fails, a note says so (the settings still apply until HeMiPix ends).
@@ -394,19 +508,31 @@ impl HeMiPixApp {
     /// A web page or a file by its default program; a note when Windows could not open it.
     fn open_target(&mut self, target: &str) {
         if !crate::sys::open(target) {
-            self.toast(tr("Windows could not open it.", "Windows to nedokázal otevřít."), Tone::Critical);
+            self.toast(
+                tr(
+                    "Windows could not open it.",
+                    "Windows to nedokázal otevřít.",
+                ),
+                Tone::Critical,
+            );
         }
     }
 
     fn show_file(&mut self, file: &Path) {
         if let Err(e) = show_in_explorer(file) {
-            let t = tr("File Explorer could not be opened: {e}", "Průzkumník souborů se nepodařilo otevřít: {e}");
+            let t = tr(
+                "File Explorer could not be opened: {e}",
+                "Průzkumník souborů se nepodařilo otevřít: {e}",
+            );
             self.toast(t.replace("{e}", &e.to_string()), Tone::Critical);
         }
     }
 
     fn save_failed(&mut self, e: &std::io::Error) {
-        let t = tr("The settings could not be saved: {e}", "Nastavení se nepodařilo uložit: {e}");
+        let t = tr(
+            "The settings could not be saved: {e}",
+            "Nastavení se nepodařilo uložit: {e}",
+        );
         self.toast(t.replace("{e}", &e.to_string()), Tone::Caution);
     }
 
@@ -421,13 +547,24 @@ impl HeMiPixApp {
 
     /// The crop editor for photo `idx`; its preview is made on another thread.
     fn open_editor(&mut self, ctx: &egui::Context, idx: usize) {
-        let Some(item) = self.items.get(idx) else { return };
+        let Some(item) = self.items.get(idx) else {
+            return;
+        };
         self.previews += 1;
         self.editor = Some(Editor::new(idx, self.previews));
-        let (src, tx, generation, ctx) = (item.src.clone(), self.preview_tx.clone(), self.previews, ctx.clone());
+        let (src, tx, generation, ctx) = (
+            item.src.clone(),
+            self.preview_tx.clone(),
+            self.previews,
+            ctx.clone(),
+        );
         std::thread::spawn(move || {
             let r = convert::preview(&src, PREVIEW).map_err(|e| match e {
-                Fail::NoCodec => tr("Windows cannot read this photo.", "Windows tuhle fotku neumí přečíst.").to_string(),
+                Fail::NoCodec => tr(
+                    "Windows cannot read this photo.",
+                    "Windows tuhle fotku neumí přečíst.",
+                )
+                .to_string(),
                 Fail::Msg(m) => m,
             });
             let _ = tx.send((generation, r));
@@ -452,7 +589,11 @@ impl HeMiPixApp {
 
     /// The background of the window: transparent where Windows 11 shows Mica, else the colour of the theme.
     fn backdrop(&self) -> egui::Color32 {
-        if self.mica { egui::Color32::TRANSPARENT } else { self.p.bg }
+        if self.mica {
+            egui::Color32::TRANSPARENT
+        } else {
+            self.p.bg
+        }
     }
 
     fn pick_files(&self) -> Option<Vec<PathBuf>> {
@@ -464,7 +605,10 @@ impl HeMiPixApp {
     }
 
     fn pick_folder(&self, title: &str) -> Option<PathBuf> {
-        rfd::FileDialog::new().set_parent(&Parent(self.hwnd)).set_title(title).pick_folder()
+        rfd::FileDialog::new()
+            .set_parent(&Parent(self.hwnd))
+            .set_title(title)
+            .pick_folder()
     }
 
     // ------------------------------------------------------------------ the window
@@ -476,8 +620,17 @@ impl HeMiPixApp {
             ui.set_min_height(40.0);
             let back = self.about || self.editor.is_some();
             if back {
-                let act = if self.editor.is_some() { Action::CropClose } else { Action::About(false) };
-                if Btn::new("").icon(glyph::BACK).subtle().show(ui, &p).clicked() {
+                let act = if self.editor.is_some() {
+                    Action::CropClose
+                } else {
+                    Action::About(false)
+                };
+                if Btn::new("")
+                    .icon(glyph::BACK)
+                    .subtle()
+                    .show(ui, &p)
+                    .clicked()
+                {
                     acts.push(act);
                 }
                 ui.add_space(4.0);
@@ -489,30 +642,57 @@ impl HeMiPixApp {
             } else {
                 "HeMiPix"
             };
-            ui.label(RichText::new(title).font(theme::display(28.0)).color(p.text));
+            ui.label(
+                RichText::new(title)
+                    .font(theme::display(28.0))
+                    .color(p.text),
+            );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if let Some(ed) = &self.editor {
                     // the other photos without leaving the editor (the frame is kept)
                     let n = self.items.len();
-                    let next = Btn::new("").icon(glyph::NEXT).subtle().enabled(ed.idx + 1 < n).tip(tr("Next photo", "Další fotka"));
+                    let next = Btn::new("")
+                        .icon(glyph::NEXT)
+                        .subtle()
+                        .enabled(ed.idx + 1 < n)
+                        .tip(tr("Next photo", "Další fotka"));
                     if next.show(ui, &p).clicked() {
                         acts.push(Action::CropApply(Some(ed.idx + 1)));
                     }
-                    ui.label(RichText::new(format!("{} / {}", ed.idx + 1, n)).size(13.0).color(p.text2));
-                    let prev = Btn::new("").icon(glyph::PREVIOUS).subtle().enabled(ed.idx > 0).tip(tr("Previous photo", "Předchozí fotka"));
+                    ui.label(
+                        RichText::new(format!("{} / {}", ed.idx + 1, n))
+                            .size(13.0)
+                            .color(p.text2),
+                    );
+                    let prev = Btn::new("")
+                        .icon(glyph::PREVIOUS)
+                        .subtle()
+                        .enabled(ed.idx > 0)
+                        .tip(tr("Previous photo", "Předchozí fotka"));
                     if prev.show(ui, &p).clicked() {
                         acts.push(Action::CropApply(ed.idx.checked_sub(1)));
                     }
                     ui.add_space(12.0);
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         if let Some(item) = self.items.get(ed.idx) {
-                            let name = item.src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                            let name = item
+                                .src
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_default();
                             ui.add_space(8.0);
-                            ui.add(egui::Label::new(RichText::new(name).size(14.0).color(p.text2)).truncate());
+                            ui.add(
+                                egui::Label::new(RichText::new(name).size(14.0).color(p.text2))
+                                    .truncate(),
+                            );
                         }
                     });
                 } else if !self.about
-                    && Btn::new("").icon(glyph::SETTINGS).subtle().show(ui, &p).clicked()
+                    && Btn::new("")
+                        .icon(glyph::SETTINGS)
+                        .subtle()
+                        .show(ui, &p)
+                        .clicked()
                 {
                     acts.push(Action::About(true));
                 }
@@ -526,14 +706,30 @@ impl HeMiPixApp {
         // the same at the top of every HeMi app: theme and language
         section(ui, &p, tr("Appearance", "Vzhled"));
         for (title, current, items, which) in [
-            (tr("Theme", "Motiv"), self.look.theme, [tr("Automatic", "Automaticky"), tr("Light", "Světlý"), tr("Dark", "Tmavý")], 0),
-            (tr("Language", "Jazyk"), self.look.language, [tr("Automatic", "Automaticky"), "English", "Čeština"], 1),
+            (
+                tr("Theme", "Motiv"),
+                self.look.theme,
+                [
+                    tr("Automatic", "Automaticky"),
+                    tr("Light", "Světlý"),
+                    tr("Dark", "Tmavý"),
+                ],
+                0,
+            ),
+            (
+                tr("Language", "Jazyk"),
+                self.look.language,
+                [tr("Automatic", "Automaticky"), "English", "Čeština"],
+                1,
+            ),
         ] {
             card(ui, &p, |ui| {
                 row_layout(ui, 44.0, |ui| {
                     ui.label(RichText::new(title).size(14.0).color(p.text));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if let Some(i) = crate::widgets::dropdown(ui, &p, current as usize, &items, 220.0) {
+                        if let Some(i) =
+                            crate::widgets::dropdown(ui, &p, current as usize, &items, 220.0)
+                        {
                             let mut l = self.look;
                             if which == 0 {
                                 l.theme = i as u8;
@@ -550,15 +746,53 @@ impl HeMiPixApp {
         section(ui, &p, tr("File Explorer", "Průzkumník souborů"));
         card(ui, &p, |ui| {
             row_layout(ui, 44.0, |ui| {
-                ui.label(RichText::new(tr("Context menu", "Kontextová nabídka")).size(14.0).color(p.text));
+                ui.label(
+                    RichText::new(tr("Context menu", "Kontextová nabídka"))
+                        .size(14.0)
+                        .color(p.text),
+                );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(RichText::new(if self.menu_on { tr("On", "Zapnuto") } else { tr("Off", "Vypnuto") }).size(14.0).color(p.text));
+                    ui.label(
+                        RichText::new(if self.menu_on {
+                            tr("On", "Zapnuto")
+                        } else {
+                            tr("Off", "Vypnuto")
+                        })
+                        .size(14.0)
+                        .color(p.text),
+                    );
                     if toggle(ui, &p, self.menu_on).clicked() {
                         acts.push(Action::ToggleMenu);
                     }
                 });
             });
         });
+        // Windows 11: the item is under "Show more options" – the full menu of Windows 10 offered instead
+        if self.win11 {
+            ui.add_space(4.0);
+            card(ui, &p, |ui| {
+                row_layout(ui, 44.0, |ui| {
+                    ui.label(RichText::new(tr("Full menu (as in Windows 10)", "Celá nabídka (jako ve Windows 10)")).size(14.0).color(p.text)).on_hover_text(tr(
+                        "All items at once, without “Show more options” – also those of other apps. For your account; applies after the next sign-in.",
+                        "Všechny položky hned, bez „Zobrazit další možnosti“ – i ty z jiných aplikací. Pro tvůj účet; projeví se po dalším přihlášení.",
+                    ));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(if self.classic_on {
+                                tr("On", "Zapnuto")
+                            } else {
+                                tr("Off", "Vypnuto")
+                            })
+                            .size(14.0)
+                            .color(p.text),
+                        );
+                        if toggle(ui, &p, self.classic_on).clicked() {
+                            acts.push(Action::ToggleClassic);
+                        }
+                    });
+                });
+            });
+        }
         ui.add_space(14.0);
         section(ui, &p, tr("Logging", "Logování"));
         card(ui, &p, |ui| {
@@ -579,7 +813,13 @@ impl HeMiPixApp {
                 });
             });
         });
-        let files = [(tr("Open log", "Otevřít log"), r"Logs\log-<day>.txt"), (tr("Open settings folder", "Otevřít složku nastavení"), r"%AppData%\HeMi\HeMiPix")];
+        let files = [
+            (tr("Open log", "Otevřít log"), r"Logs\log-<day>.txt"),
+            (
+                tr("Open app folder", "Otevřít složku aplikace"),
+                r"%AppData%\HeMi\HeMiPix",
+            ),
+        ];
         match card(ui, &p, |ui| crate::widgets::button_row(ui, &p, &files)) {
             Some(0) => acts.push(Action::OpenLog),
             Some(_) => acts.push(Action::OpenSettingsFolder),
@@ -602,14 +842,33 @@ impl HeMiPixApp {
         value(ui, tr("Version", "Verze"), env!("CARGO_PKG_VERSION"));
         // the links side by side in one card (they wrap when the window is narrow)
         let mut links: Vec<(&str, &str, Action)> = vec![
-            (tr("Project on GitHub", "Projekt na GitHubu"), PROJECT, Action::Open(format!("https://{PROJECT}"))),
-            (tr("What’s new", "Co je nového"), RELEASES, Action::Open(format!("https://{RELEASES}"))),
-            (tr("Report a problem", "Nahlásit problém"), CONTACT, Action::Open(format!("https://{CONTACT}"))),
+            (
+                tr("GitHub", "GitHub"),
+                PROJECT,
+                Action::Open(format!("https://{PROJECT}")),
+            ),
+            (
+                tr("What’s new", "Co je nového"),
+                RELEASES,
+                Action::Open(format!("https://{RELEASES}")),
+            ),
+            (
+                tr("Report a problem", "Nahlásit problém"),
+                CONTACT,
+                Action::Open(format!("https://{CONTACT}")),
+            ),
             (tr("Licenses", "Licence"), "", Action::OpenLicences),
         ];
         // HeMi Launcher on this PC: the updates are its job
         if crate::launcher::exe().is_some() {
-            links.insert(2, ("HeMi Launcher", tr("Updates", "Aktualizace"), Action::Launcher));
+            links.insert(
+                2,
+                (
+                    "HeMi Launcher",
+                    tr("Updates", "Aktualizace"),
+                    Action::Launcher,
+                ),
+            );
         }
         ui.add_space(10.0);
         section(ui, &p, tr("Links", "Odkazy"));
@@ -625,22 +884,51 @@ impl HeMiPixApp {
         let busy = self.run.is_some();
         ui.horizontal(|ui| {
             ui.set_min_height(32.0);
-            ui.label(RichText::new(tr("Photos", "Fotky")).font(theme::semibold(14.0)).color(p.text));
+            ui.label(
+                RichText::new(tr("Photos", "Fotky"))
+                    .font(theme::semibold(14.0))
+                    .color(p.text),
+            );
             if !self.items.is_empty() {
                 let total: u64 = self.items.iter().map(|i| i.size).sum();
-                ui.label(RichText::new(format!("{} · {}", count(self.items.len()), size_text(total))).size(13.0).color(p.text2));
+                ui.label(
+                    RichText::new(format!(
+                        "{} · {}",
+                        count(self.items.len()),
+                        size_text(total)
+                    ))
+                    .size(13.0)
+                    .color(p.text2),
+                );
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if !self.items.is_empty()
-                    && Btn::new("").icon(glyph::DELETE).subtle().enabled(!busy).tip(tr("Clear the list", "Vyprázdnit seznam")).show(ui, &p).clicked()
+                    && Btn::new("")
+                        .icon(glyph::DELETE)
+                        .subtle()
+                        .enabled(!busy)
+                        .tip(tr("Clear the list", "Vyprázdnit seznam"))
+                        .show(ui, &p)
+                        .clicked()
                 {
                     acts.push(Action::Clear);
                 }
-                if Btn::new(tr("Folder…", "Složka…")).icon(glyph::FOLDER).enabled(!busy).show(ui, &p).clicked() {
+                if Btn::new(tr("Folder…", "Složka…"))
+                    .icon(glyph::FOLDER)
+                    .enabled(!busy)
+                    .show(ui, &p)
+                    .clicked()
+                {
                     acts.push(Action::AddFolder);
                 }
-                let add = Btn::new(tr("Add photos…", "Přidat fotky…")).icon(glyph::ADD).enabled(!busy);
-                let add = if self.items.is_empty() { add.accent() } else { add };
+                let add = Btn::new(tr("Add photos…", "Přidat fotky…"))
+                    .icon(glyph::ADD)
+                    .enabled(!busy);
+                let add = if self.items.is_empty() {
+                    add.accent()
+                } else {
+                    add
+                };
                 if add.show(ui, &p).clicked() {
                     acts.push(Action::AddFiles);
                 }
@@ -660,18 +948,24 @@ impl HeMiPixApp {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.set_min_height(ui.available_height());
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, 48.0, self.items.len(), |ui, rows| {
-                    for i in rows {
-                        self.row(ui, i, busy, acts);
-                    }
-                });
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show_rows(ui, 48.0, self.items.len(), |ui, rows| {
+                        for i in rows {
+                            self.row(ui, i, busy, acts);
+                        }
+                    });
             });
     }
 
     fn row(&self, ui: &mut egui::Ui, i: usize, busy: bool, acts: &mut Vec<Action>) {
         let p = self.p;
         let item = &self.items[i];
-        let name = item.src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let name = item
+            .src
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
         let w = ui.available_width();
         ui.allocate_ui_with_layout(vec2(w, 48.0), Layout::left_to_right(Align::Center), |ui| {
             ui.set_min_size(vec2(w, 48.0));
@@ -684,25 +978,54 @@ impl HeMiPixApp {
             };
             if matches!(item.state, State::Working) {
                 let (r, _) = ui.allocate_exact_size(vec2(32.0, 32.0), egui::Sense::hover());
-                egui::Spinner::new().size(18.0).color(p.accent_text).paint_at(ui, egui::Rect::from_center_size(r.center(), vec2(18.0, 18.0)));
+                egui::Spinner::new()
+                    .size(18.0)
+                    .color(p.accent_text)
+                    .paint_at(
+                        ui,
+                        egui::Rect::from_center_size(r.center(), vec2(18.0, 18.0)),
+                    );
             } else {
                 glyph_box(ui, g, 18.0, color);
             }
             ui.add_space(4.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if !busy && Btn::new("").icon(glyph::CLOSE).subtle().tip(tr("Remove from the list", "Odebrat ze seznamu")).show(ui, &p).clicked() {
+                if !busy
+                    && Btn::new("")
+                        .icon(glyph::CLOSE)
+                        .subtle()
+                        .tip(tr("Remove from the list", "Odebrat ze seznamu"))
+                        .show(ui, &p)
+                        .clicked()
+                {
                     acts.push(Action::Remove(i));
                 }
                 if !busy {
-                    let tip = if item.crop.is_some() { tr("Cropped – change the crop", "Oříznuto – změnit ořez") } else { tr("Crop", "Oříznout") };
+                    let tip = if item.crop.is_some() {
+                        tr("Cropped – change the crop", "Oříznuto – změnit ořez")
+                    } else {
+                        tr("Crop", "Oříznout")
+                    };
                     let crop = Btn::new("").icon(glyph::CROP).subtle().tip(tip);
-                    let crop = if item.crop.is_some() { crop.tint(p.accent_text) } else { crop };
+                    let crop = if item.crop.is_some() {
+                        crop.tint(p.accent_text)
+                    } else {
+                        crop
+                    };
                     if crop.show(ui, &p).clicked() {
                         acts.push(Action::Crop(i));
                     }
                 }
                 if let State::Done(d) = &item.state
-                    && Btn::new("").icon(glyph::OPEN_FOLDER).subtle().tip(tr("Show in File Explorer", "Zobrazit v Průzkumníkovi souborů")).show(ui, &p).clicked()
+                    && Btn::new("")
+                        .icon(glyph::OPEN_FOLDER)
+                        .subtle()
+                        .tip(tr(
+                            "Show in File Explorer",
+                            "Zobrazit v Průzkumníkovi souborů",
+                        ))
+                        .show(ui, &p)
+                        .clicked()
                 {
                     acts.push(Action::ShowFile(d.out.clone()));
                 }
@@ -711,39 +1034,93 @@ impl HeMiPixApp {
                 match &item.state {
                     State::Done(d) => {
                         let less = 100.0 - d.out_size as f64 * 100.0 / d.in_size.max(1) as f64;
-                        let pct = if less >= 0.5 { format!("−{}", percent(&format!("{less:.0}"))) } else { format!("+{}", percent(&format!("{:.0}", -less))) };
-                        ui.label(RichText::new(pct).font(theme::semibold(13.0)).color(if less >= 0.5 { p.success } else { p.text2 }));
-                        ui.label(RichText::new(format!("{} → {}", size_text(d.in_size), size_text(d.out_size))).size(13.0).color(p.text2));
+                        let pct = if less >= 0.5 {
+                            format!("−{}", percent(&format!("{less:.0}")))
+                        } else {
+                            format!("+{}", percent(&format!("{:.0}", -less)))
+                        };
+                        ui.label(
+                            RichText::new(pct)
+                                .font(theme::semibold(13.0))
+                                .color(if less >= 0.5 { p.success } else { p.text2 }),
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "{} → {}",
+                                size_text(d.in_size),
+                                size_text(d.out_size)
+                            ))
+                            .size(13.0)
+                            .color(p.text2),
+                        );
                     }
                     State::Working => {
-                        ui.label(RichText::new(tr("Converting…", "Převádím…")).size(13.0).color(p.accent_text));
+                        ui.label(
+                            RichText::new(tr("Converting…", "Převádím…"))
+                                .size(13.0)
+                                .color(p.accent_text),
+                        );
                     }
                     State::Skipped => {
-                        ui.label(RichText::new(tr("Skipped – the file exists", "Přeskočeno – soubor už existuje")).size(13.0).color(p.caution));
+                        ui.label(
+                            RichText::new(tr(
+                                "Skipped – the file exists",
+                                "Přeskočeno – soubor už existuje",
+                            ))
+                            .size(13.0)
+                            .color(p.caution),
+                        );
                     }
                     _ => {
-                        ui.label(RichText::new(size_text(item.size)).size(13.0).color(p.text2));
+                        ui.label(
+                            RichText::new(size_text(item.size))
+                                .size(13.0)
+                                .color(p.text2),
+                        );
                     }
                 }
                 ui.add_space(12.0);
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    let cropped = if item.crop.is_some() { tr("Cropped · ", "Oříznuto · ") } else { "" };
+                    let cropped = if item.crop.is_some() {
+                        tr("Cropped · ", "Oříznuto · ")
+                    } else {
+                        ""
+                    };
                     let detail = match &item.state {
                         State::Done(d) => format!(
                             "→ {} · {} × {}{}",
-                            d.out.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+                            d.out
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_default(),
                             d.width,
                             d.height,
                             d.note.map(|n| format!(" · {n}")).unwrap_or_default()
                         ),
                         State::Failed(e) => e.clone(),
-                        _ => format!("{cropped}{}", item.src.parent().map(|d| d.display().to_string()).unwrap_or_default()),
+                        _ => format!(
+                            "{cropped}{}",
+                            item.src
+                                .parent()
+                                .map(|d| d.display().to_string())
+                                .unwrap_or_default()
+                        ),
                     };
-                    let detail_color = if matches!(item.state, State::Failed(_)) { p.critical } else { p.text2 };
+                    let detail_color = if matches!(item.state, State::Failed(_)) {
+                        p.critical
+                    } else {
+                        p.text2
+                    };
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 1.0;
-                        ui.add(egui::Label::new(RichText::new(name).size(14.0).color(p.text)).truncate());
-                        ui.add(egui::Label::new(RichText::new(detail).size(12.0).color(detail_color)).truncate());
+                        ui.add(
+                            egui::Label::new(RichText::new(name).size(14.0).color(p.text))
+                                .truncate(),
+                        );
+                        ui.add(
+                            egui::Label::new(RichText::new(detail).size(12.0).color(detail_color))
+                                .truncate(),
+                        );
                     });
                 });
             });
@@ -753,17 +1130,43 @@ impl HeMiPixApp {
     fn empty(&self, ui: &mut egui::Ui) {
         let p = self.p;
         let r = ui.available_rect_before_wrap();
-        ui.painter().rect_stroke(r.shrink(1.0), CARD_RADIUS, Stroke::new(1.0, p.card_stroke), StrokeKind::Inside);
+        ui.painter().rect_stroke(
+            r.shrink(1.0),
+            CARD_RADIUS,
+            Stroke::new(1.0, p.card_stroke),
+            StrokeKind::Inside,
+        );
         ui.allocate_rect(r, egui::Sense::hover());
         let c = r.center();
         let painter = ui.painter();
-        painter.text(c - vec2(0.0, 44.0), Align2::CENTER_CENTER, glyph::PHOTO, theme::icon(44.0), p.text3);
-        painter.text(c + vec2(0.0, 8.0), Align2::CENTER_CENTER, tr("Drop photos or folders here", "Přetáhni sem fotky nebo složky"), theme::semibold(16.0), p.text);
+        painter.text(
+            c - vec2(0.0, 44.0),
+            Align2::CENTER_CENTER,
+            glyph::PHOTO,
+            theme::icon(44.0),
+            p.text3,
+        );
+        painter.text(
+            c + vec2(0.0, 8.0),
+            Align2::CENTER_CENTER,
+            tr(
+                "Drop photos or folders here",
+                "Přetáhni sem fotky nebo složky",
+            ),
+            theme::semibold(16.0),
+            p.text,
+        );
         let hint = tr(
             "To JPG, PNG, WebP or TIFF – all at once.",
             "Na JPG, PNG, WebP nebo TIFF – všechny najednou.",
         );
-        painter.text(c + vec2(0.0, 34.0), Align2::CENTER_CENTER, hint, theme::body(13.0), p.text2);
+        painter.text(
+            c + vec2(0.0, 34.0),
+            Align2::CENTER_CENTER,
+            hint,
+            theme::body(13.0),
+            p.text2,
+        );
     }
 
     /// The settings on the right: quality, where to save, what to do with an existing file, metadata.
@@ -778,15 +1181,30 @@ impl HeMiPixApp {
 
             ui.horizontal(|ui| {
                 ui.set_min_height(32.0);
-                ui.label(RichText::new(tr("Result", "Výsledek")).font(theme::semibold(14.0)).color(p.text));
+                ui.label(
+                    RichText::new(tr("Result", "Výsledek"))
+                        .font(theme::semibold(14.0))
+                        .color(p.text),
+                );
             });
             ui.add_space(4.0);
             card(ui, &p, |ui| {
                 row_layout(ui, 36.0, |ui| {
-                    two_lines(ui, &p, tr("Format", "Formát"), tr("What the photos are converted to", "Na co se fotky převedou"));
+                    two_lines(
+                        ui,
+                        &p,
+                        tr("Format", "Formát"),
+                        tr(
+                            "What the photos are converted to",
+                            "Na co se fotky převedou",
+                        ),
+                    );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let items: Vec<&str> = Format::ALL.iter().map(|f| f.label()).collect();
-                        let cur = Format::ALL.iter().position(|&f| f == self.s.format).unwrap_or(0);
+                        let cur = Format::ALL
+                            .iter()
+                            .position(|&f| f == self.s.format)
+                            .unwrap_or(0);
                         if let Some(i) = dropdown(ui, &p, cur, &items, control) {
                             self.s.format = Format::ALL[i];
                         }
@@ -796,16 +1214,33 @@ impl HeMiPixApp {
             card(ui, &p, |ui| {
                 if self.s.format.lossy() {
                     row_layout(ui, 32.0, |ui| {
-                        ui.label(RichText::new(tr("Quality", "Kvalita")).size(14.0).color(p.text));
+                        ui.label(
+                            RichText::new(tr("Quality", "Kvalita"))
+                                .size(14.0)
+                                .color(p.text),
+                        );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(RichText::new(self.s.quality.to_string()).font(theme::semibold(14.0)).color(p.text));
+                            ui.label(
+                                RichText::new(self.s.quality.to_string())
+                                    .font(theme::semibold(14.0))
+                                    .color(p.text),
+                            );
                         });
                     });
                     slider(ui, &p, &mut self.s.quality, 30..=100, width - 30.0);
                     let hint = match self.s.quality {
-                        0..=59 => tr("Small file, visibly worse picture", "Malý soubor, viditelně horší obraz"),
-                        60..=79 => tr("Smaller file, good for sharing", "Menší soubor, dobré na sdílení"),
-                        80..=90 => tr("Hard to tell from the original", "Od originálu skoro k nerozeznání"),
+                        0..=59 => tr(
+                            "Small file, visibly worse picture",
+                            "Malý soubor, viditelně horší obraz",
+                        ),
+                        60..=79 => tr(
+                            "Smaller file, good for sharing",
+                            "Menší soubor, dobré na sdílení",
+                        ),
+                        80..=90 => tr(
+                            "Hard to tell from the original",
+                            "Od originálu skoro k nerozeznání",
+                        ),
                         _ => tr("Best picture, bigger file", "Nejlepší obraz, větší soubor"),
                     };
                     ui.label(RichText::new(hint).size(12.0).color(p.text2));
@@ -815,7 +1250,10 @@ impl HeMiPixApp {
                             ui,
                             &p,
                             tr("Quality", "Kvalita"),
-                            tr("Lossless – every pixel stays, the files are bigger", "Bezztrátově – zůstane každý pixel, soubory jsou větší"),
+                            tr(
+                                "Lossless – every pixel stays, the files are bigger",
+                                "Bezztrátově – zůstane každý pixel, soubory jsou větší",
+                            ),
                         );
                     });
                 }
@@ -825,11 +1263,23 @@ impl HeMiPixApp {
             section(ui, &p, tr("Saving", "Ukládání"));
             card(ui, &p, |ui| {
                 row_layout(ui, 36.0, |ui| {
-                    ui.label(RichText::new(tr("Save to", "Uložit")).size(14.0).color(p.text));
+                    ui.label(
+                        RichText::new(tr("Save to", "Uložit"))
+                            .size(14.0)
+                            .color(p.text),
+                    );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let folder = self.s.format.label().to_uppercase();
-                        let beside = if i18n::cz() { format!("Do složky „{folder}“") } else { format!("Folder “{folder}”") };
-                        let items = [tr("Next to the photos", "Vedle fotek"), beside.as_str(), tr("A chosen folder", "Do vybrané složky")];
+                        let beside = if i18n::cz() {
+                            format!("Do složky „{folder}“")
+                        } else {
+                            format!("Folder “{folder}”")
+                        };
+                        let items = [
+                            tr("Next to the photos", "Vedle fotek"),
+                            beside.as_str(),
+                            tr("A chosen folder", "Do vybrané složky"),
+                        ];
                         let cur = match self.s.output {
                             Output::Same => 0,
                             Output::Subfolder => 1,
@@ -846,7 +1296,14 @@ impl HeMiPixApp {
                 if self.s.output == Output::Folder
                     && let Some(f) = &self.s.folder
                 {
-                    ui.add(egui::Label::new(RichText::new(f.display().to_string()).size(12.0).color(p.text2)).truncate());
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(f.display().to_string())
+                                .size(12.0)
+                                .color(p.text2),
+                        )
+                        .truncate(),
+                    );
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         if Btn::new(tr("Change…", "Změnit…")).show(ui, &p).clicked() {
@@ -857,16 +1314,25 @@ impl HeMiPixApp {
             });
             card(ui, &p, |ui| {
                 row_layout(ui, 36.0, |ui| {
-                    ui.label(RichText::new(tr("If the file exists", "Když soubor už existuje")).size(14.0).color(p.text));
+                    ui.label(
+                        RichText::new(tr("If the file exists", "Když soubor už existuje"))
+                            .size(14.0)
+                            .color(p.text),
+                    );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let items = [tr("Add a number", "Přidat číslo"), tr("Replace it", "Nahradit"), tr("Skip the photo", "Fotku přeskočit")];
+                        let items = [
+                            tr("Add a number", "Přidat číslo"),
+                            tr("Replace it", "Nahradit"),
+                            tr("Skip the photo", "Fotku přeskočit"),
+                        ];
                         let cur = match self.s.existing {
                             Existing::Number => 0,
                             Existing::Replace => 1,
                             Existing::Skip => 2,
                         };
                         if let Some(i) = dropdown(ui, &p, cur, &items, control) {
-                            self.s.existing = [Existing::Number, Existing::Replace, Existing::Skip][i];
+                            self.s.existing =
+                                [Existing::Number, Existing::Replace, Existing::Skip][i];
                         }
                     });
                 });
@@ -874,24 +1340,33 @@ impl HeMiPixApp {
             card(ui, &p, |ui| {
                 row_layout(ui, 36.0, |ui| {
                     // one choice: everything, everything but the location, or nothing (TIFF gets none)
-                    let detail = if self.s.format.has_exif() && self.s.keep_exif && self.s.remove_gps {
-                        // only the GPS block goes: the serial numbers, the owner's name and the MakerNote stay
-                        tr("Camera serial numbers stay", "Sériová čísla fotoaparátu zůstanou")
-                    } else if self.s.format.has_exif() {
-                        tr("Date, camera, location", "Datum, fotoaparát, poloha")
-                    } else {
-                        tr("Not carried into TIFF", "Do TIFFu se nepřenášejí")
-                    };
+                    let detail =
+                        if self.s.format.has_exif() && self.s.keep_exif && self.s.remove_gps {
+                            // only the GPS block goes: the serial numbers, the owner's name and the MakerNote stay
+                            tr(
+                                "Camera serial numbers stay",
+                                "Sériová čísla fotoaparátu zůstanou",
+                            )
+                        } else if self.s.format.has_exif() {
+                            tr("Date, camera, location", "Datum, fotoaparát, poloha")
+                        } else {
+                            tr("Not carried into TIFF", "Do TIFFu se nepřenášejí")
+                        };
                     two_lines(ui, &p, tr("Metadata", "Metadata"), detail);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let items = [tr("Keep all", "Ponechat vše"), tr("Without location", "Bez polohy"), tr("Remove", "Odstranit")];
+                        let items = [
+                            tr("Keep all", "Ponechat vše"),
+                            tr("Without location", "Bez polohy"),
+                            tr("Remove", "Odstranit"),
+                        ];
                         let cur = match (self.s.keep_exif, self.s.remove_gps) {
                             (false, _) => 2,
                             (true, true) => 1,
                             (true, false) => 0,
                         };
                         if let Some(i) = dropdown(ui, &p, cur, &items, control) {
-                            (self.s.keep_exif, self.s.remove_gps) = [(true, false), (true, true), (false, false)][i];
+                            (self.s.keep_exif, self.s.remove_gps) =
+                                [(true, false), (true, true), (false, false)][i];
                         }
                     });
                 });
@@ -917,20 +1392,28 @@ impl HeMiPixApp {
                 None,
             );
             ui.horizontal(|ui| {
-                if Btn::new(tr("Install the extensions…", "Nainstalovat rozšíření…")).icon(glyph::ADD).accent().show(ui, &p).clicked() {
+                if Btn::new(tr("Install the extensions…", "Nainstalovat rozšíření…"))
+                    .icon(glyph::ADD)
+                    .accent()
+                    .show(ui, &p)
+                    .clicked()
+                {
                     acts.push(Action::ShowDeps);
                 }
-                if Btn::new(tr("Hide", "Skrýt")).subtle().show(ui, &p).clicked() {
+                if Btn::new(tr("Hide", "Skrýt"))
+                    .subtle()
+                    .show(ui, &p)
+                    .clicked()
+                {
                     acts.push(Action::DismissCodec);
                 }
             });
             ui.add_space(8.0);
         }
-        if let Some(t) = &self.toast {
-            if info_bar(ui, &p, t.tone, &t.text, Some(())) {
-                acts.push(Action::DismissToast);
-            }
-            ui.add_space(8.0);
+        if let Some(t) = &self.toast
+            && toast(ui.ctx(), &p, t.tone, &t.text, 20.0)
+        {
+            acts.push(Action::DismissToast);
         }
         // the progress, or what the last conversion saved
         if let Some(run) = &self.run {
@@ -939,23 +1422,48 @@ impl HeMiPixApp {
                 .replace("{b}", &run.total.to_string());
             ui.label(RichText::new(t).size(13.0).color(p.text));
             ui.add_space(4.0);
-            progress(ui, &p, run.finished as f32 / run.total.max(1) as f32, ui.available_width());
+            progress(
+                ui,
+                &p,
+                run.finished as f32 / run.total.max(1) as f32,
+                ui.available_width(),
+            );
             ui.add_space(10.0);
         } else {
-            let done: Vec<&Done> = self.items.iter().filter_map(|i| if let State::Done(d) = &i.state { Some(d) } else { None }).collect();
+            let done: Vec<&Done> = self
+                .items
+                .iter()
+                .filter_map(|i| {
+                    if let State::Done(d) = &i.state {
+                        Some(d)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
             if !done.is_empty() {
-                let (a, b) = (done.iter().map(|d| d.in_size).sum::<u64>(), done.iter().map(|d| d.out_size).sum::<u64>());
+                let (a, b) = (
+                    done.iter().map(|d| d.in_size).sum::<u64>(),
+                    done.iter().map(|d| d.out_size).sum::<u64>(),
+                );
                 let less = 100.0 - b as f64 * 100.0 / a.max(1) as f64;
                 ui.horizontal(|ui| {
                     // Czech: the verb agrees with the count ("Převedena 1 fotka", "Převedeny 3 fotky", "Převedeno 5 fotek")
                     let t = tr("{n} converted · {a} → {b}", "{verb} {n} · {a} → {b}")
-                        .replace("{verb}", i18n::plural(done.len(), "Převedena", "Převedeny", "Převedeno"))
+                        .replace(
+                            "{verb}",
+                            i18n::plural(done.len(), "Převedena", "Převedeny", "Převedeno"),
+                        )
                         .replace("{n}", &count(done.len()))
                         .replace("{a}", &size_text(a))
                         .replace("{b}", &size_text(b));
                     ui.label(RichText::new(t).size(13.0).color(p.text));
                     if less >= 0.5 {
-                        ui.label(RichText::new(format!("(−{})", percent(&format!("{less:.0}")))).font(theme::semibold(13.0)).color(p.success));
+                        ui.label(
+                            RichText::new(format!("(−{})", percent(&format!("{less:.0}"))))
+                                .font(theme::semibold(13.0))
+                                .color(p.success),
+                        );
                     }
                 });
                 ui.add_space(6.0);
@@ -965,17 +1473,36 @@ impl HeMiPixApp {
             ui.set_min_height(32.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if self.run.is_some() {
-                    if Btn::new(tr("Stop", "Zastavit")).icon(glyph::STOP).show(ui, &p).clicked() {
+                    if Btn::new(tr("Stop", "Zastavit"))
+                        .icon(glyph::STOP)
+                        .show(ui, &p)
+                        .clicked()
+                    {
                         acts.push(Action::Stop);
                     }
                     return;
                 }
                 let pending = self.pending();
-                let label = if pending > 0 { tr("Convert {n}", "Převést {n}").replace("{n}", &count_object(pending)) } else { tr("Convert", "Převést").to_string() };
-                if Btn::new(&label).icon(glyph::CHECK).accent().enabled(pending > 0).show(ui, &p).clicked() {
+                let label = if pending > 0 {
+                    tr("Convert {n}", "Převést {n}").replace("{n}", &count_object(pending))
+                } else {
+                    tr("Convert", "Převést").to_string()
+                };
+                if Btn::new(&label)
+                    .icon(glyph::CHECK)
+                    .accent()
+                    .enabled(pending > 0)
+                    .show(ui, &p)
+                    .clicked()
+                {
                     acts.push(Action::Convert);
                 }
-                if self.last_out.is_some() && Btn::new(tr("Open folder", "Otevřít složku")).icon(glyph::OPEN_FOLDER).show(ui, &p).clicked() {
+                if self.last_out.is_some()
+                    && Btn::new(tr("Open folder", "Otevřít složku"))
+                        .icon(glyph::OPEN_FOLDER)
+                        .show(ui, &p)
+                        .clicked()
+                {
                     acts.push(Action::OpenOutput);
                 }
             });
@@ -998,24 +1525,48 @@ impl HeMiPixApp {
                     }
                 }
                 ui.add_space(4.0);
-                let tip = tr("Turn the shape (landscape / portrait)", "Otočit tvar (na šířku / na výšku)");
-                if Btn::new("").icon(glyph::ROTATE).enabled(ed.ratio != Ratio::Free && ed.ratio != Ratio::R1x1).tip(tip).show(ui, &p).clicked() {
+                let tip = tr(
+                    "Turn the shape (landscape / portrait)",
+                    "Otočit tvar (na šířku / na výšku)",
+                );
+                if Btn::new("")
+                    .icon(glyph::ROTATE)
+                    .enabled(ed.ratio != Ratio::Free && ed.ratio != Ratio::R1x1)
+                    .tip(tip)
+                    .show(ui, &p)
+                    .clicked()
+                {
                     ed.turn();
                 }
                 ui.add_space(12.0);
                 if !ed.loading() {
                     let (w, h) = ed.pixels();
-                    ui.label(RichText::new(format!("{w} × {h} px")).size(13.0).color(p.text2));
+                    ui.label(
+                        RichText::new(format!("{w} × {h} px"))
+                            .size(13.0)
+                            .color(p.text2),
+                    );
                 }
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if Btn::new(tr("Done", "Hotovo")).icon(glyph::CHECK).accent().enabled(ed.error.is_none()).show(ui, &p).clicked() {
+                if Btn::new(tr("Done", "Hotovo"))
+                    .icon(glyph::CHECK)
+                    .accent()
+                    .enabled(ed.error.is_none())
+                    .show(ui, &p)
+                    .clicked()
+                {
                     acts.push(Action::CropApply(None));
                 }
                 if Btn::new(tr("Cancel", "Zrušit")).show(ui, &p).clicked() {
                     acts.push(Action::CropClose);
                 }
-                if Btn::new(tr("Whole photo", "Celá fotka")).subtle().enabled(!ed.loading()).show(ui, &p).clicked() {
+                if Btn::new(tr("Whole photo", "Celá fotka"))
+                    .subtle()
+                    .enabled(!ed.loading())
+                    .show(ui, &p)
+                    .clicked()
+                {
                     ed.reset();
                 }
             });
@@ -1027,7 +1578,11 @@ impl HeMiPixApp {
     fn deps_dialog(&mut self, ctx: &egui::Context, acts: &mut Vec<Action>) {
         let Some(m) = self.deps else { return };
         let p = self.p;
-        let frame = egui::Frame::new().fill(p.dialog).stroke(Stroke::new(1.0, p.card_stroke)).corner_radius(8).shadow(ctx.global_style().visuals.window_shadow);
+        let frame = egui::Frame::new()
+            .fill(p.dialog)
+            .stroke(Stroke::new(1.0, p.card_stroke))
+            .corner_radius(8)
+            .shadow(ctx.global_style().visuals.window_shadow);
         let width = 480.0;
         let modal = egui::Modal::new(Id::unique("deps")).backdrop_color(p.smoke).frame(frame).show(ctx, |ui| {
             ui.set_width(width);
@@ -1098,16 +1653,36 @@ impl HeMiPixApp {
     }
 
     fn drop_overlay(&self, ctx: &egui::Context) {
-        if !ctx.input(|i| !i.raw.hovered_files.is_empty()) || self.run.is_some() || self.editor.is_some() {
+        if !ctx.input(|i| !i.raw.hovered_files.is_empty())
+            || self.run.is_some()
+            || self.editor.is_some()
+        {
             return;
         }
         let p = self.p;
         let painter = ctx.layer_painter(LayerId::new(Order::Foreground, Id::unique("drop")));
         let r = ctx.content_rect().shrink(14.0);
         painter.rect_filled(r, CARD_RADIUS, p.bg.gamma_multiply(0.94));
-        painter.rect_stroke(r, CARD_RADIUS, Stroke::new(2.0, p.accent), StrokeKind::Inside);
-        painter.text(r.center() - vec2(0.0, 22.0), Align2::CENTER_CENTER, glyph::PHOTO, theme::icon(36.0), p.accent_text);
-        painter.text(r.center() + vec2(0.0, 22.0), Align2::CENTER_CENTER, tr("Drop the photos here", "Pusť fotky sem"), theme::semibold(20.0), p.text);
+        painter.rect_stroke(
+            r,
+            CARD_RADIUS,
+            Stroke::new(2.0, p.accent),
+            StrokeKind::Inside,
+        );
+        painter.text(
+            r.center() - vec2(0.0, 22.0),
+            Align2::CENTER_CENTER,
+            glyph::PHOTO,
+            theme::icon(36.0),
+            p.accent_text,
+        );
+        painter.text(
+            r.center() + vec2(0.0, 22.0),
+            Align2::CENTER_CENTER,
+            tr("Drop the photos here", "Pusť fotky sem"),
+            theme::semibold(20.0),
+            p.text,
+        );
     }
 
     fn act(&mut self, ctx: &egui::Context, acts: Vec<Action>) {
@@ -1120,7 +1695,9 @@ impl HeMiPixApp {
                     crate::i18n::set(l.language);
                     self.look = l;
                     // the new colours at once, not after the next look at the theme
-                    self.theme_checked = Instant::now().checked_sub(Duration::from_secs(5)).unwrap_or_else(Instant::now);
+                    self.theme_checked = Instant::now()
+                        .checked_sub(Duration::from_secs(5))
+                        .unwrap_or_else(Instant::now);
                 }
                 Action::AddFiles => {
                     if let Some(f) = self.pick_files() {
@@ -1128,7 +1705,9 @@ impl HeMiPixApp {
                     }
                 }
                 Action::AddFolder => {
-                    if let Some(d) = self.pick_folder(tr("Choose a folder with photos", "Vyber složku s fotkami")) {
+                    if let Some(d) = self
+                        .pick_folder(tr("Choose a folder with photos", "Vyber složku s fotkami"))
+                    {
                         self.add(vec![d]);
                     }
                 }
@@ -1148,7 +1727,10 @@ impl HeMiPixApp {
                     }
                 }
                 Action::PickOutput => {
-                    if let Some(d) = self.pick_folder(tr("Choose the folder for the new files", "Vyber složku pro nové soubory")) {
+                    if let Some(d) = self.pick_folder(tr(
+                        "Choose the folder for the new files",
+                        "Vyber složku pro nové soubory",
+                    )) {
                         self.s.folder = Some(d);
                         self.s.output = Output::Folder;
                         self.save_settings();
@@ -1164,16 +1746,40 @@ impl HeMiPixApp {
                     Ok(()) => {
                         self.menu_on = crate::shell_menu::is_on();
                         // Windows 11 shows it only under "Show more options" (its new menu has no place for it without a
-                        // signed package; the classic menu of Windows 10 is ignored by current builds)
-                        let text = match (self.menu_on, crate::sys::windows_11()) {
+                        // signed package) – unless the full menu of Windows 10 is on, offered below the switch
+                        let text = match (self.menu_on, self.win11 && !self.classic_on) {
                             (true, true) => tr(
-                                "HeMiPix is in the File Explorer menu of photos and folders, under “Show more options”.",
-                                "HeMiPix je v nabídce fotek a složek v Průzkumníkovi pod „Zobrazit další možnosti“.",
+                                "HeMiPix is in the File Explorer menu of photos and folders, under “Show more options”. To see it at once, turn on “Full menu” below.",
+                                "HeMiPix je v nabídce fotek a složek v Průzkumníkovi pod „Zobrazit další možnosti“. Aby byl vidět hned, zapni níže „Celá nabídka“.",
                             ),
-                            (true, false) => tr("HeMiPix is in the File Explorer menu of photos and folders.", "HeMiPix je v nabídce fotek a složek v Průzkumníkovi."),
-                            _ => tr("The item was removed from the File Explorer menu.", "Položka byla z nabídky Průzkumníka souborů odebrána."),
+                            (true, false) => tr(
+                                "HeMiPix is in the File Explorer menu of photos and folders.",
+                                "HeMiPix je v nabídce fotek a složek v Průzkumníkovi.",
+                            ),
+                            _ => tr(
+                                "The item was removed from the File Explorer menu.",
+                                "Položka byla z nabídky Průzkumníka souborů odebrána.",
+                            ),
                         };
                         self.toast(text, Tone::Success);
+                    }
+                    Err(e) => self.toast(e, Tone::Critical),
+                },
+                Action::ToggleClassic => match crate::shell_menu::set_classic(!self.classic_on) {
+                    Ok(()) => {
+                        self.classic_on = crate::shell_menu::classic_is_on();
+                        crate::log::write(if self.classic_on {
+                            "Full context menu turned on"
+                        } else {
+                            "Full context menu turned off"
+                        });
+                        self.toast(
+                            tr(
+                                "It applies after the next sign-in.",
+                                "Projeví se po dalším přihlášení.",
+                            ),
+                            Tone::Success,
+                        );
                     }
                     Err(e) => self.toast(e, Tone::Critical),
                 },
@@ -1185,7 +1791,10 @@ impl HeMiPixApp {
                 Action::OpenLog => match crate::log::file().filter(|f| f.is_file()) {
                     Some(f) => self.open_target(&f.display().to_string()),
                     None => {
-                        let t = tr("There is no log yet – turn on Logging and convert some photos.", "Log zatím není – zapni Logování a převeď nějaké fotky.");
+                        let t = tr(
+                            "There is no log yet – turn on Logging and convert some photos.",
+                            "Log zatím není – zapni Logování a převeď nějaké fotky.",
+                        );
                         self.toast(t, Tone::Caution);
                     }
                 },
@@ -1193,9 +1802,17 @@ impl HeMiPixApp {
                     let r = crate::settings::dir()
                         .ok_or_else(|| std::io::Error::other("%AppData%"))
                         .and_then(|d| std::fs::create_dir_all(&d).map(|()| d))
-                        .and_then(|d| std::process::Command::new(crate::deps::program("explorer.exe")).arg(d).spawn().map(drop));
+                        .and_then(|d| {
+                            std::process::Command::new(crate::deps::program("explorer.exe"))
+                                .arg(d)
+                                .spawn()
+                                .map(drop)
+                        });
                     if let Err(e) = r {
-                        let t = tr("File Explorer could not be opened: {e}", "Průzkumník souborů se nepodařilo otevřít: {e}");
+                        let t = tr(
+                            "File Explorer could not be opened: {e}",
+                            "Průzkumník souborů se nepodařilo otevřít: {e}",
+                        );
                         self.toast(t.replace("{e}", &e.to_string()), Tone::Critical);
                     }
                 }
@@ -1203,7 +1820,10 @@ impl HeMiPixApp {
                 Action::Open(t) => self.open_target(&t),
                 Action::Launcher => {
                     if let Err(e) = crate::launcher::open() {
-                        let t = tr("HeMi Launcher could not be started: {e}", "HeMi Launcher se nepodařilo spustit: {e}");
+                        let t = tr(
+                            "HeMi Launcher could not be started: {e}",
+                            "HeMi Launcher se nepodařilo spustit: {e}",
+                        );
                         self.toast(t.replace("{e}", &e.to_string()), Tone::Critical);
                     }
                 }
@@ -1217,7 +1837,10 @@ impl HeMiPixApp {
                 Action::DismissToast => self.toast = None,
                 Action::DismissCodec => self.no_codec = false,
                 Action::ShowDeps => {
-                    self.deps = Some(Missing { heif: true, hevc: true });
+                    self.deps = Some(Missing {
+                        heif: true,
+                        hevc: true,
+                    });
                     self.check_deps(ctx);
                 }
                 Action::InstallDeps => {
@@ -1277,7 +1900,13 @@ impl eframe::App for HeMiPixApp {
         ctx.request_repaint_after(Duration::from_millis(500));
 
         // photos dropped from File Explorer, and photos other starts of HeMiPix left (File Explorer item)
-        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .collect()
+        });
         if !dropped.is_empty() && self.run.is_none() && self.editor.is_none() {
             self.add(dropped);
         }
@@ -1290,7 +1919,12 @@ impl eframe::App for HeMiPixApp {
         }
         // the crop editor: Enter keeps the frame, Esc leaves it
         if self.editor.is_some() {
-            let (enter, esc) = ctx.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
+            let (enter, esc) = ctx.input(|i| {
+                (
+                    i.key_pressed(egui::Key::Enter),
+                    i.key_pressed(egui::Key::Escape),
+                )
+            });
             if esc {
                 self.editor = None;
             } else if enter {
@@ -1301,16 +1935,31 @@ impl eframe::App for HeMiPixApp {
         let bg = self.backdrop();
         let mut acts = Vec::new();
         egui::Panel::top("header")
-            .frame(egui::Frame::new().fill(bg).inner_margin(Margin { left: 28, right: 28, top: 14, bottom: 14 }))
+            .frame(egui::Frame::new().fill(bg).inner_margin(Margin {
+                left: 28,
+                right: 28,
+                top: 14,
+                bottom: 14,
+            }))
             .show_separator_line(false)
             .show(ui, |ui| self.header(ui, &mut acts));
         if self.editor.is_some() {
             egui::Panel::bottom("crop-footer")
-                .frame(egui::Frame::new().fill(bg).inner_margin(Margin { left: 28, right: 28, top: 10, bottom: 16 }))
+                .frame(egui::Frame::new().fill(bg).inner_margin(Margin {
+                    left: 28,
+                    right: 28,
+                    top: 10,
+                    bottom: 16,
+                }))
                 .show_separator_line(false)
                 .show(ui, |ui| self.crop_footer(ui, &mut acts));
             egui::CentralPanel::default()
-                .frame(egui::Frame::new().fill(bg).inner_margin(Margin { left: 28, right: 28, top: 0, bottom: 0 }))
+                .frame(egui::Frame::new().fill(bg).inner_margin(Margin {
+                    left: 28,
+                    right: 28,
+                    top: 0,
+                    bottom: 0,
+                }))
                 .show(ui, |ui| {
                     let p = self.p;
                     egui::Frame::new()
@@ -1326,27 +1975,56 @@ impl eframe::App for HeMiPixApp {
                 });
         } else if self.about {
             egui::CentralPanel::default()
-                .frame(egui::Frame::new().fill(bg).inner_margin(Margin { left: 28, right: 28, top: 0, bottom: 4 }))
+                .frame(egui::Frame::new().fill(bg).inner_margin(Margin {
+                    left: 28,
+                    right: 28,
+                    top: 0,
+                    bottom: 4,
+                }))
                 .show(ui, |ui| {
                     egui::ScrollArea::vertical().show(ui, |ui| self.about_page(ui, &mut acts));
                 });
         } else {
             egui::Panel::bottom("footer")
-                .frame(egui::Frame::new().fill(bg).inner_margin(Margin { left: 28, right: 28, top: 10, bottom: 16 }))
+                .frame(egui::Frame::new().fill(bg).inner_margin(Margin {
+                    left: 28,
+                    right: 28,
+                    top: 10,
+                    bottom: 16,
+                }))
                 .show_separator_line(false)
                 .show(ui, |ui| self.footer(ui, &mut acts));
             egui::Panel::right("settings")
                 .exact_size(374.0)
                 .resizable(false)
-                .frame(egui::Frame::new().fill(bg).inner_margin(Margin { left: 8, right: 14, top: 0, bottom: 4 }))
+                .frame(egui::Frame::new().fill(bg).inner_margin(Margin {
+                    left: 8,
+                    right: 14,
+                    top: 0,
+                    bottom: 4,
+                }))
                 .show_separator_line(false)
                 .show(ui, |ui| {
-                    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                        egui::Frame::new().inner_margin(Margin { left: 0, right: 14, top: 0, bottom: 8 }).show(ui, |ui| self.settings(ui, &mut acts));
-                    });
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            egui::Frame::new()
+                                .inner_margin(Margin {
+                                    left: 0,
+                                    right: 14,
+                                    top: 0,
+                                    bottom: 8,
+                                })
+                                .show(ui, |ui| self.settings(ui, &mut acts));
+                        });
                 });
             egui::CentralPanel::default()
-                .frame(egui::Frame::new().fill(bg).inner_margin(Margin { left: 28, right: 20, top: 0, bottom: 4 }))
+                .frame(egui::Frame::new().fill(bg).inner_margin(Margin {
+                    left: 28,
+                    right: 20,
+                    top: 0,
+                    bottom: 4,
+                }))
                 .show(ui, |ui| self.list(ui, &mut acts));
         }
         self.drop_overlay(&ctx);
@@ -1372,7 +2050,9 @@ fn walk(dir: &Path, depth: u32, format: Format, out: &mut Vec<PathBuf>) {
     if depth > 8 {
         return;
     }
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
     let mut list: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
     list.sort();
     for p in list {
@@ -1380,7 +2060,11 @@ fn walk(dir: &Path, depth: u32, format: Format, out: &mut Vec<PathBuf>) {
         // Windows `is_symlink` is true for both – the name-surrogate reparse points – but not for OneDrive folders)
         let link = std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink());
         if p.is_dir() {
-            if !link && !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')) {
+            if !link
+                && !p
+                    .file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with('.'))
+            {
                 walk(&p, depth + 1, format, out);
             }
         } else if convert::is_input(&p) && !format.is(&p) {
@@ -1390,19 +2074,31 @@ fn walk(dir: &Path, depth: u32, format: Format, out: &mut Vec<PathBuf>) {
 }
 /// "1 photo" / "5 photos", "1 fotka" / "3 fotky" / "5 fotek".
 fn count(n: usize) -> String {
-    let word = if i18n::cz() { i18n::plural(n, "fotka", "fotky", "fotek") } else { i18n::plural(n, "photo", "photos", "photos") };
+    let word = if i18n::cz() {
+        i18n::plural(n, "fotka", "fotky", "fotek")
+    } else {
+        i18n::plural(n, "photo", "photos", "photos")
+    };
     format!("{n} {word}")
 }
 
 /// The same as the object of a verb ("Převést 1 fotku"); English does not change.
 fn count_object(n: usize) -> String {
-    let word = if i18n::cz() { i18n::plural(n, "fotku", "fotky", "fotek") } else { i18n::plural(n, "photo", "photos", "photos") };
+    let word = if i18n::cz() {
+        i18n::plural(n, "fotku", "fotky", "fotek")
+    } else {
+        i18n::plural(n, "photo", "photos", "photos")
+    };
     format!("{n} {word}")
 }
 
 /// A percentage: "42%" in English, "42 %" in Czech.
 fn percent(v: &str) -> String {
-    if i18n::cz() { format!("{v} %") } else { format!("{v}%") }
+    if i18n::cz() {
+        format!("{v} %")
+    } else {
+        format!("{v}%")
+    }
 }
 
 /// A file size as people read it: "820 kB", "3.4 MB" (Czech: "3,4 MB").
@@ -1414,14 +2110,25 @@ fn size_text(bytes: u64) -> String {
     } else {
         (bytes as f64 / 1e3, "kB")
     };
-    let text = if unit == "kB" || v >= 100.0 { format!("{v:.0}") } else { format!("{v:.1}") };
-    let text = if i18n::cz() { text.replace('.', ",") } else { text };
+    let text = if unit == "kB" || v >= 100.0 {
+        format!("{v:.0}")
+    } else {
+        format!("{v:.1}")
+    };
+    let text = if i18n::cz() {
+        text.replace('.', ",")
+    } else {
+        text
+    };
     format!("{text} {unit}")
 }
 
 /// File Explorer with the file selected.
 fn show_in_explorer(file: &Path) -> std::io::Result<()> {
-    std::process::Command::new(crate::deps::program("explorer.exe")).arg(format!("/select,{}", file.display())).spawn().map(drop)
+    std::process::Command::new(crate::deps::program("explorer.exe"))
+        .arg(format!("/select,{}", file.display()))
+        .spawn()
+        .map(drop)
 }
 
 /// The window as the owner of the file dialogs.
@@ -1439,6 +2146,8 @@ impl HasWindowHandle for Parent {
 impl HasDisplayHandle for Parent {
     fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
         // SAFETY: a Windows display handle holds no pointer; it is valid for as long as the process runs.
-        Ok(unsafe { DisplayHandle::borrow_raw(RawDisplayHandle::Windows(WindowsDisplayHandle::new())) })
+        Ok(unsafe {
+            DisplayHandle::borrow_raw(RawDisplayHandle::Windows(WindowsDisplayHandle::new()))
+        })
     }
 }

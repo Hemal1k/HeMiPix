@@ -71,14 +71,23 @@ fn file() -> Option<PathBuf> {
 }
 impl Settings {
     pub fn options(&self) -> Options {
-        Options { format: self.format, quality: self.quality, keep_exif: self.keep_exif, remove_gps: self.remove_gps }
+        Options {
+            format: self.format,
+            quality: self.quality,
+            keep_exif: self.keep_exif,
+            remove_gps: self.remove_gps,
+        }
     }
 
     pub fn load() -> Settings {
         let mut s = Settings::default();
-        let Some(text) = file().and_then(|f| std::fs::read_to_string(f).ok()) else { return s };
+        let Some(text) = file().and_then(|f| std::fs::read_to_string(f).ok()) else {
+            return s;
+        };
         for line in text.lines() {
-            let Some((k, v)) = line.split_once('=') else { continue };
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
             let (k, v) = (k.trim(), v.trim());
             let b = v == "1" || v.eq_ignore_ascii_case("true");
             match k {
@@ -130,7 +139,10 @@ impl Settings {
             self.format.ext(),
             self.quality,
             output,
-            self.folder.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
+            self.folder
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
             existing,
             b(self.keep_exif),
             b(self.remove_gps),

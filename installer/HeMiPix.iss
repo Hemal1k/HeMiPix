@@ -23,7 +23,7 @@ AppPublisher=Richard Hemala
 AppPublisherURL=https://github.com/Hemal1k/HeMiPix
 AppSupportURL=https://github.com/Hemal1k/HeMiPix/issues
 AppUpdatesURL=https://github.com/Hemal1k/HeMiPix/releases
-DefaultDirName={autopf}\HeMi\HeMiPix
+DefaultDirName={code:DefaultDir}
 UsePreviousAppDir=no
 DisableDirPage=yes
 DisableProgramGroupPage=yes
@@ -108,6 +108,15 @@ cs.DeleteSettings=Smazat i nastavení HeMiPixu?%n%nKdyž ho necháš, použije s
 // new folder ("--repair" points the File Explorer items to it) and the old folder is deleted.
 var
   OldFolder: String;
+
+// For this user: next to the settings in %AppData%\HeMi\HeMiPix (2026-12); for all users: Program Files\HeMi\HeMiPix.
+function DefaultDir(Param: String): String;
+begin
+  if IsAdminInstallMode then
+    Result := ExpandConstant('{commonpf}\HeMi\HeMiPix')
+  else
+    Result := ExpandConstant('{userappdata}\HeMi\HeMiPix');
+end;
 
 function FindOldFolder: String;
 begin

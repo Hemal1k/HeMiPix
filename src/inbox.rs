@@ -4,7 +4,9 @@
 use std::path::PathBuf;
 use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
 use windows_sys::Win32::System::Threading::CreateMutexW;
-use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    FindWindowW, IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow,
+};
 
 fn dir() -> PathBuf {
     std::env::temp_dir().join("HeMiPix-inbox")
@@ -27,7 +29,14 @@ pub fn send(paths: &[PathBuf]) {
         // handed over (the window still comes to the front, and they can be dropped on it)
         let _ = std::fs::create_dir_all(dir());
         let text: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
-        let name = format!("{}-{}.txt", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+        let name = format!(
+            "{}-{}.txt",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
         // written under another name first, so the window never reads half a list
         let tmp = dir().join(format!("{name}.part"));
         if std::fs::write(&tmp, text.join("\n")).is_ok() {
@@ -50,13 +59,23 @@ pub fn send(paths: &[PathBuf]) {
 
 /// The photos other starts left since the last look (their lists are removed).
 pub fn take() -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(dir()) else { return Vec::new() };
-    let mut files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "txt")).collect();
+    let Ok(entries) = std::fs::read_dir(dir()) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "txt"))
+        .collect();
     files.sort();
     let mut paths = Vec::new();
     for f in files {
         if let Ok(text) = std::fs::read_to_string(&f) {
-            paths.extend(text.lines().filter(|l| !l.trim().is_empty()).map(PathBuf::from));
+            paths.extend(
+                text.lines()
+                    .filter(|l| !l.trim().is_empty())
+                    .map(PathBuf::from),
+            );
         }
         // a list that cannot be removed would be read again; its photos are then only known already (not added twice)
         let _ = std::fs::remove_file(&f);

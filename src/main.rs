@@ -7,11 +7,11 @@ mod convert;
 mod crop;
 mod deps;
 mod i18n;
+mod inbox;
+mod info;
 mod launcher;
 mod log;
 mod look;
-mod inbox;
-mod info;
 mod settings;
 mod shell_menu;
 mod sys;
@@ -44,7 +44,11 @@ fn main() -> eframe::Result {
     let _ = inbox::take();
     shell_menu::repair_if_broken();
 
-    let icon = egui::IconData { rgba: include_bytes!("../assets/HeMiPix-64.rgba").to_vec(), width: 64, height: 64 };
+    let icon = egui::IconData {
+        rgba: include_bytes!("../assets/HeMiPix-64.rgba").to_vec(),
+        width: 64,
+        height: 64,
+    };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("HeMiPix")
@@ -58,5 +62,9 @@ fn main() -> eframe::Result {
         centered: true,
         ..Default::default()
     };
-    eframe::run_native("HeMiPix", options, Box::new(move |cc| Ok(Box::new(app::HeMiPixApp::new(cc, paths)))))
+    eframe::run_native(
+        "HeMiPix",
+        options,
+        Box::new(move |cc| Ok(Box::new(app::HeMiPixApp::new(cc, paths)))),
+    )
 }

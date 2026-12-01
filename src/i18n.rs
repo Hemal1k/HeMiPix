@@ -46,4 +46,3 @@ pub fn plural<'a>(n: usize, one: &'a str, few: &'a str, many: &'a str) -> &'a st
         _ => many,
     }
 }
-

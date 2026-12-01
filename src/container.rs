@@ -21,7 +21,13 @@ pub fn png_with_exif(png: &[u8], tiff: &[u8]) -> Vec<u8> {
 }
 
 /// The WebP of libwebp as an extended file with the colour profile and the Exif block (either may be missing).
-pub fn webp_with(webp: &[u8], width: u32, height: u32, icc: Option<&[u8]>, exif: Option<&[u8]>) -> Vec<u8> {
+pub fn webp_with(
+    webp: &[u8],
+    width: u32,
+    height: u32,
+    icc: Option<&[u8]>,
+    exif: Option<&[u8]>,
+) -> Vec<u8> {
     if icc.is_none() && exif.is_none() {
         return webp.to_vec();
     }
@@ -34,8 +40,11 @@ pub fn webp_with(webp: &[u8], width: u32, height: u32, icc: Option<&[u8]>, exif:
     let mut at = 12;
     while at + 8 <= webp.len() {
         let id = &webp[at..at + 4];
-        let size = u32::from_le_bytes([webp[at + 4], webp[at + 5], webp[at + 6], webp[at + 7]]) as usize;
-        let Some(data) = webp.get(at + 8..at + 8 + size) else { return webp.to_vec() };
+        let size =
+            u32::from_le_bytes([webp[at + 4], webp[at + 5], webp[at + 6], webp[at + 7]]) as usize;
+        let Some(data) = webp.get(at + 8..at + 8 + size) else {
+            return webp.to_vec();
+        };
         match id {
             b"VP8X" => flags |= data.first().copied().unwrap_or(0),
             b"ALPH" => {
@@ -52,7 +61,9 @@ pub fn webp_with(webp: &[u8], width: u32, height: u32, icc: Option<&[u8]>, exif:
     if exif.is_some() {
         flags |= 0x08;
     }
-    let mut body = Vec::with_capacity(webp.len() + icc.map_or(0, |i| i.len()) + exif.map_or(0, |e| e.len()) + 64);
+    let mut body = Vec::with_capacity(
+        webp.len() + icc.map_or(0, |i| i.len()) + exif.map_or(0, |e| e.len()) + 64,
+    );
     body.extend_from_slice(b"WEBP");
     let mut vp8x = [0u8; 10];
     vp8x[0] = flags;
@@ -90,7 +101,11 @@ fn crc32(data: &[u8]) -> u32 {
     for &b in data {
         crc ^= b as u32;
         for _ in 0..8 {
-            crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
         }
     }
     !crc
@@ -108,7 +123,15 @@ mod tests {
     #[test]
     fn webp_extended() {
         // a simple lossy file: RIFF, WEBP, a "VP8 " chunk of 3 bytes (padded)
-        let simple = [b"RIFF".as_slice(), &16u32.to_le_bytes(), b"WEBP", b"VP8 ", &3u32.to_le_bytes(), &[1, 2, 3, 0]].concat();
+        let simple = [
+            b"RIFF".as_slice(),
+            &16u32.to_le_bytes(),
+            b"WEBP",
+            b"VP8 ",
+            &3u32.to_le_bytes(),
+            &[1, 2, 3, 0],
+        ]
+        .concat();
         let out = webp_with(&simple, 640, 480, Some(&[9, 9]), Some(b"MM"));
         assert_eq!(&out[12..16], b"VP8X");
         assert_eq!(out[20], 0x28);

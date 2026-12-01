@@ -25,20 +25,31 @@ impl Missing {
 pub fn check() -> Missing {
     // Debug builds only: HEMIPIX_TEST_DEPS=1 shows the dialog on a PC that has the extensions
     if cfg!(debug_assertions) && std::env::var("HEMIPIX_TEST_DEPS").is_ok() {
-        return Missing { heif: true, hevc: true };
+        return Missing {
+            heif: true,
+            hevc: true,
+        };
     }
     let script = "$h = [bool](Get-AppxPackage -Name Microsoft.HEIFImageExtension); $v = [bool](Get-AppxPackage -Name 'Microsoft.HEVCVideoExtension*'); \"$h $v\"";
     let out = Command::new(program("powershell.exe"))
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
         .creation_flags(CREATE_NO_WINDOW)
         .output();
-    let Ok(out) = out else { return Missing { heif: false, hevc: false } };
+    let Ok(out) = out else {
+        return Missing {
+            heif: false,
+            hevc: false,
+        };
+    };
     let text = String::from_utf8_lossy(&out.stdout).to_lowercase();
     let mut parts = text.split_whitespace();
     // when PowerShell cannot tell, nothing is offered (a failed conversion still shows the note)
     let has = |p: Option<&str>| p.is_none_or(|v| v == "true");
     let (heif, hevc) = (has(parts.next()), has(parts.next()));
-    Missing { heif: !heif, hevc: !hevc }
+    Missing {
+        heif: !heif,
+        hevc: !hevc,
+    }
 }
 
 /// Installs what is missing. When winget fails, the install window of the Microsoft Store opens instead, so the user
@@ -46,7 +57,16 @@ pub fn check() -> Missing {
 pub fn install(m: Missing) {
     if m.heif {
         let ok = Command::new(program("winget.exe"))
-            .args(["install", "--id", "9PMMSR1CGPWG", "--source", "msstore", "--silent", "--accept-package-agreements", "--accept-source-agreements"])
+            .args([
+                "install",
+                "--id",
+                "9PMMSR1CGPWG",
+                "--source",
+                "msstore",
+                "--silent",
+                "--accept-package-agreements",
+                "--accept-source-agreements",
+            ])
             .creation_flags(CREATE_NO_WINDOW)
             .status()
             .is_ok_and(|s| s.success());
@@ -65,14 +85,20 @@ pub fn install(m: Missing) {
 /// of HeMiPix.exe first (often Downloads), where any "powershell.exe" would then run at every start.
 pub fn program(exe: &str) -> std::path::PathBuf {
     use std::path::PathBuf;
-    let env = |name: &str, default: &str| std::env::var_os(name).map_or_else(|| PathBuf::from(default), PathBuf::from);
+    let env = |name: &str, default: &str| {
+        std::env::var_os(name).map_or_else(|| PathBuf::from(default), PathBuf::from)
+    };
     let windows = env("SystemRoot", r"C:\Windows");
     let system = {
         use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
         let mut buf = [0u16; 260];
         // SAFETY: the buffer is valid for its length; the call writes at most that many characters
         let n = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
-        if n > 0 && n < buf.len() { PathBuf::from(String::from_utf16_lossy(&buf[..n])) } else { windows.join("System32") }
+        if n > 0 && n < buf.len() {
+            PathBuf::from(String::from_utf16_lossy(&buf[..n]))
+        } else {
+            windows.join("System32")
+        }
     };
     match exe.to_ascii_lowercase().as_str() {
         "powershell.exe" => system.join(r"WindowsPowerShell\v1.0\powershell.exe"),
