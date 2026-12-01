@@ -12,12 +12,7 @@ pub struct Look {
 }
 
 fn file() -> Option<PathBuf> {
-    Some(
-        PathBuf::from(std::env::var_os("APPDATA")?)
-            .join("HeMi")
-            .join("HeMiPix")
-            .join("appearance.ini"),
-    )
+    Some(crate::settings::config_dir()?.join("appearance.ini"))
 }
 
 impl Look {

@@ -66,8 +66,22 @@ pub fn dir() -> Option<PathBuf> {
 }
 
 /// %AppData%\HeMi\HeMiPix\settings.ini
+/// %AppData%\HeMi\HeMiPix\Config – the settings apart from the app and its logs (the user's wish, 2026-12). What older
+/// versions kept in %AppData%\HeMi\HeMiPix itself is moved there when the folder is made.
+pub fn config_dir() -> Option<PathBuf> {
+    let base = dir()?;
+    let config = base.join("Config");
+    if !config.is_dir() {
+        let _ = std::fs::create_dir_all(&config);
+        for name in ["settings.ini", "appearance.ini"] {
+            let _ = std::fs::rename(base.join(name), config.join(name));
+        }
+    }
+    Some(config)
+}
+
 fn file() -> Option<PathBuf> {
-    Some(dir()?.join("settings.ini"))
+    Some(config_dir()?.join("settings.ini"))
 }
 impl Settings {
     pub fn options(&self) -> Options {
