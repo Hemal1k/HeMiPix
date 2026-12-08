@@ -29,7 +29,8 @@ DisableDirPage=yes
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 ; the first page asks: for me only (default, no administrator) or for all users (Program Files, asks for administrator)
-PrivilegesRequiredOverridesAllowed=dialog commandline
+PrivilegesRequiredOverridesAllowed=commandline
+UsePreviousPrivileges=no
 ArchitecturesAllowed=x64compatible or arm64
 ArchitecturesInstallIn64BitMode=x64compatible or arm64
 MinVersion=10.0
@@ -94,13 +95,15 @@ en.ExtDesc=HEIC photos are read by Windows itself, with two free extensions.
 en.ExtText=These are missing on this PC (without them HeMiPix converts everything but HEIC). After the installation HEIF is installed by winget from the Microsoft Store, and the Microsoft Store page of HEVC opens. Their license terms:
 en.ExtLicense=license terms
 en.ExtAccept=I accept the license terms and want them installed
-en.DeleteSettings=Delete the settings of HeMiPix too?%n%nKeep them to use them again when you install HeMiPix later.
 cs.ExtTitle=Rozšíření fotek od Microsoftu
 cs.ExtDesc=Fotky HEIC čte samotný Windows pomocí dvou bezplatných rozšíření.
 cs.ExtText=V tomto počítači chybí (bez nich HeMiPix převede vše kromě HEIC). Po instalaci se HEIF nainstaluje pomocí wingetu z Microsoft Storu a otevře se stránka HEVC v Microsoft Storu. Jejich licenční podmínky:
 cs.ExtLicense=licenční podmínky
 cs.ExtAccept=Souhlasím s licenčními podmínkami a chci je nainstalovat
-cs.DeleteSettings=Smazat i nastavení HeMiPixu?%n%nKdyž ho necháš, použije se znovu, až HeMiPix nainstaluješ příště.
+
+; one window for the whole setup and uninstall, as in all HeMi installers (OneWindow.iss)
+#define SettingsDir "{userappdata}\HeMi\HeMiPix"
+#include "OneWindow.iss"
 
 [Code]
 // Since 2026-11 the HeMi apps go into one folder HeMi, as their settings do (%AppData%\HeMi\<app>): {autopf}\HeMi\HeMiPix.
@@ -269,8 +272,8 @@ begin
   if CurUninstallStep <> usPostUninstall then Exit;
   Dir := ExpandConstant('{userappdata}\HeMi\HeMiPix');
   if not DirExists(Dir) then Exit;
-  if UninstallSilent then Exit;
-  if MsgBox(CustomMessage('DeleteSettings'), mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
+  // the check box on the first page of the uninstall window (a quiet uninstall keeps them)
+  if DeleteWanted then
   begin
     DelTree(Dir, True, True, True);
     RemoveDir(ExpandConstant('{userappdata}\HeMi'));
