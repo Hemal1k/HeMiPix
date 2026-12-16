@@ -2,10 +2,7 @@
 
 [![Latest release](https://img.shields.io/github/v/release/Hemal1k/HeMiPix?label=release)](https://github.com/Hemal1k/HeMiPix/releases/latest) [![Downloads](https://img.shields.io/github/downloads/Hemal1k/HeMiPix/total)](https://github.com/Hemal1k/HeMiPix/releases) [![License: MIT](https://img.shields.io/github/license/Hemal1k/HeMiPix)](LICENSE) ![Windows 10 / 11](https://img.shields.io/badge/Windows-10%20%2F%2011-0078D4)
 
-Photos from an iPhone are HEIC – and many programs and websites still want **JPG**. HeMiPix converts photos between
-**HEIC, JPG, PNG, WebP and TIFF** – **whole folders at once** –, can make them **smaller** and lets you **crop** each
-photo with a frame you drag. In the look of Windows 11, and it never goes online by itself (only the optional install of
-the HEIC extensions, after you agree, uses winget and the Microsoft Store).
+Converts, shrinks and crops photos in bulk. Turn iPhone HEIC photos into JPG, or convert between HEIC, JPG, PNG, WebP and TIFF – whole folders at once, smaller if you like, each one cropped the way you want. Your photos never leave your PC.
 
 **[Download](https://github.com/Hemal1k/HeMiPix/releases/latest)** · [Project page](https://hemal1k.github.io/hemipix.html) · [Report a problem](https://github.com/Hemal1k/HeMiPix/issues)
 
