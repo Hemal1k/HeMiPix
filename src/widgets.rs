@@ -1,4 +1,4 @@
-//! The controls of HeMiDock (WinUI 3) painted in egui – the same as in HeMiUnlocker and HeMiPad.
+//! The controls of the HeMi apps (in the Fluent style of Windows 11) painted in egui – the same as in HeMiUnlocker and HeMiPad.
 
 use crate::theme::{self, Palette, glyph};
 use eframe::egui::{
@@ -24,7 +24,7 @@ pub fn section(ui: &mut egui::Ui, p: &Palette, text: &str) {
     ui.add_space(4.0);
 }
 
-/// A card of the settings of HeMiDock: the card colour, a thin frame, rounded corners.
+/// A card of the settings: the card colour, a thin frame, rounded corners.
 pub fn card<R>(ui: &mut egui::Ui, p: &Palette, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     egui::Frame::new()
         .fill(p.card)
@@ -547,7 +547,7 @@ pub fn dropdown(
             if row.hovered() || on {
                 painter.rect_filled(
                     r,
-                    4,
+                    8,
                     if row.hovered() {
                         p.subtle_hover
                     } else {
