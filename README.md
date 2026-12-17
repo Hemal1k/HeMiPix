@@ -80,7 +80,7 @@ installer (`installer\HeMiPix.iss`) and the portable exe files (x64 and ARM64). 
 | `src\settings.rs` | What HeMiPix remembers between runs. |
 | `src\shell_menu.rs` | The optional File Explorer item (`HKCU\Software\Classes`). |
 | `src\sys.rs` | Small shared helpers for the Windows API (UTF-16 strings, opening links). |
-| `src\theme.rs`, `src\widgets.rs`, `src\i18n.rs` | The Windows 11 look in egui and the texts in two languages. |
+| `src\theme.rs`, `src\ui.rs`, `src\i18n.rs` | The Windows 11 look in GPUI and the texts in two languages. |
 | `assets` | The icon and the notices of the components. |
 
 ## License
