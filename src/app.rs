@@ -1,24 +1,17 @@
-//! The window of HeMiPix: the photos to convert on the left, the settings on the right, the progress, the File
-//! Explorer switch and the Convert button at the bottom; the crop editor in the whole window. Laid out like
-//! HeMiUnlocker and the settings of HeMiDock: a large title, small semibold section headers, cards with a frame.
+//! The window of HeMiPix: the photos to convert on the left, the settings on the right, the progress and the Convert
+//! button at the bottom; the crop editor in the whole window. Laid out like HeMiUnlocker and the settings of HeMiDock:
+//! a large title, small semibold section headers, cards with a frame.
 
 use crate::convert::{self, CropRect, Done, Event, Fail, Format, Job, Preview};
-use crate::crop::{Editor, Ratio};
+use crate::crop::{Editor, FrameDrag, Ratio};
 use crate::deps::{self, Missing};
 use crate::i18n::{self, tr};
 use crate::settings::{Existing, Output, Settings};
-use crate::theme::{self, Palette, glyph};
-use crate::widgets::{
-    Btn, CARD_RADIUS, Tone, card, checkbox, dropdown, glyph_box, info_bar, progress, row_layout,
-    section, slider, toast, toggle, two_lines,
-};
-use eframe::egui::{
-    self, Align, Align2, Id, LayerId, Layout, Margin, Order, RichText, Stroke, StrokeKind, vec2,
-};
-use raw_window_handle::{
-    DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, RawDisplayHandle,
-    RawWindowHandle, WindowHandle, WindowsDisplayHandle,
-};
+use crate::theme::{self, Color32, Palette, fonts, glyph};
+use crate::ui::{self, Btn, Tone, card, row, section, text};
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -32,6 +25,8 @@ const RELEASES: &str = "github.com/Hemal1k/HeMiPix/releases";
 const PROJECT: &str = "github.com/Hemal1k/HeMiPix";
 /// The longer side of the preview in the crop editor.
 const PREVIEW: u32 = 1800;
+/// Set by the threads (a converted photo, a preview, the extensions): the window looks at their results.
+static DIRTY: AtomicBool = AtomicBool::new(false);
 
 enum State {
     Waiting,
@@ -63,6 +58,7 @@ struct Toast {
     until: Instant,
 }
 
+#[derive(Clone)]
 enum Action {
     /// The theme or the language changed.
     SetLook(crate::look::Look),
@@ -81,20 +77,26 @@ enum Action {
     OpenLog,
     OpenSettingsFolder,
     About(bool),
+    /// A combo box opened (its number) or closed.
+    Dropdown(Option<u8>),
     Open(String),
     OpenLicences,
     /// HeMi Launcher, for the updates.
     Launcher,
     DismissToast,
     DismissCodec,
-    /// The extensions of the Microsoft Store: look again and offer them, install them, not now.
+    /// The extensions of the Microsoft Store: look again and offer them, accept, install them, not now.
     ShowDeps,
+    ToggleAccept,
     InstallDeps,
     CloseDeps,
-    /// The crop editor: open for a photo, apply (and go on to another photo), close.
+    /// The crop editor: open for a photo, apply (and go on to another photo), close; a shape, turned, the whole photo.
     Crop(usize),
     CropApply(Option<usize>),
     CropClose,
+    CropRatio(Ratio),
+    CropTurn,
+    CropReset,
 }
 
 pub struct HeMiPixApp {
@@ -115,6 +117,8 @@ pub struct HeMiPixApp {
     hwnd: isize,
     /// The theme and the language chosen in the settings.
     look: crate::look::Look,
+    /// The language the window was last drawn in.
+    language: u8,
     menu_on: bool,
     /// Windows 11 with the full right-click menu of Windows 10 (for this user).
     classic_on: bool,
@@ -125,33 +129,47 @@ pub struct HeMiPixApp {
     no_codec: bool,
     /// Where the last converted photo went (for "Open folder").
     last_out: Option<PathBuf>,
-    /// Mica of Windows 11 behind the window (the background is transparent then).
-    mica: bool,
     /// The extensions for HEIC: what is missing (the dialog is open while Some), accepted, installing since.
     deps: Option<Missing>,
     deps_accept: bool,
     deps_installing: bool,
     deps_tx: Sender<Missing>,
     deps_rx: Receiver<Missing>,
+    /// The open combo box: 0 theme, 1 language, 2 format, 3 save to, 4 existing file, 5 metadata.
+    dropdown: Option<u8>,
+    focus: FocusHandle,
+    slider_focus: FocusHandle,
+    list_scroll: UniformListScrollHandle,
 }
 
 impl HeMiPixApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, paths: Vec<PathBuf>) -> Self {
+    pub fn new(paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut look = crate::look::Look::load();
         look.language = crate::i18n::start_shared(look.language);
-        crate::i18n::watch_shared(&cc.egui_ctx);
+        crate::i18n::watch_shared();
         let source = theme::read_source(look.theme);
         let p = theme::palette(&source);
-        theme::install_fonts(&cc.egui_ctx);
-        theme::apply(&cc.egui_ctx, &p);
-        let hwnd = match cc.window_handle().map(|h| h.as_raw()) {
-            Ok(RawWindowHandle::Win32(w)) => w.hwnd.get(),
-            _ => 0,
-        };
-        let mica = theme::style_window(hwnd, &p, true);
+        let hwnd = window_hwnd(window);
+        theme::style_window(hwnd, &p);
+        apply_component_theme(&p, cx);
         let (tx, rx) = channel();
         let (preview_tx, preview_rx) = channel();
         let (deps_tx, deps_rx) = channel();
+        // the results of the threads, the language and the theme: looked at often while something runs, else seldom
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                let Ok(fast) = this.update_in(cx, |app, window, cx| app.tick(window, cx)) else {
+                    break;
+                };
+                let wait = if fast { 80 } else { 400 };
+                cx.background_executor()
+                    .timer(Duration::from_millis(wait))
+                    .await;
+            }
+        })
+        .detach();
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
         let mut app = HeMiPixApp {
             s: Settings::load(),
             items: Vec::new(),
@@ -168,6 +186,7 @@ impl HeMiPixApp {
             theme_checked: Instant::now(),
             inbox_checked: Instant::now(),
             hwnd,
+            language: look.language,
             look,
             menu_on: crate::shell_menu::is_on(),
             classic_on: crate::shell_menu::classic_is_on(),
@@ -176,18 +195,54 @@ impl HeMiPixApp {
             toast: None,
             no_codec: false,
             last_out: None,
-            mica,
             deps: None,
             deps_accept: false,
             deps_installing: false,
             deps_tx,
             deps_rx,
+            dropdown: None,
+            focus,
+            slider_focus: cx.focus_handle(),
+            list_scroll: UniformListScrollHandle::new(),
         };
         crate::log::set(app.s.logging);
         crate::log::catch_panics();
-        app.check_deps(&cc.egui_ctx);
+        app.check_deps();
         app.add(paths);
         app
+    }
+
+    /// One look at what changed; true while something runs (then the next look comes soon).
+    fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let dirty = DIRTY.swap(false, Ordering::Relaxed);
+        let mut changed = dirty || self.toast.is_some();
+        self.poll();
+        // another HeMi app switched the shared language: this app's setting follows it
+        if self.look.language != crate::i18n::choice() {
+            self.look.language = crate::i18n::choice();
+            let _ = self.look.save();
+        }
+        if self.language != self.look.language {
+            self.language = self.look.language;
+            changed = true;
+        }
+        changed |= self.follow_theme(cx);
+        // photos other starts of HeMiPix left (the File Explorer item)
+        if self.inbox_checked.elapsed() >= Duration::from_millis(400) && self.run.is_none() {
+            self.inbox_checked = Instant::now();
+            let sent = crate::inbox::take();
+            if !sent.is_empty() {
+                self.add(sent);
+                window.activate_window();
+                changed = true;
+            }
+        }
+        if changed || self.run.is_some() {
+            cx.notify();
+        }
+        self.run.is_some()
+            || self.deps_installing
+            || self.editor.as_ref().is_some_and(|e| e.loading())
     }
 
     // ------------------------------------------------------------------ the list
@@ -235,8 +290,13 @@ impl HeMiPixApp {
             if !matches!(item.state, State::Waiting | State::Failed(_)) {
                 continue;
             }
-            // converted before (and cropped anew since): the same file again
-            if let Some(prev) = item.last_out.clone().filter(|p| !taken.contains(&key(p))) {
+            // converted before (and cropped anew since): the same file again – unless another format was chosen since
+            // (its data would go into a file of the old extension)
+            if let Some(prev) = item
+                .last_out
+                .clone()
+                .filter(|p| self.s.format.is(p) && !taken.contains(&key(p)))
+            {
                 taken.insert(key(&prev));
                 item.state = State::Waiting;
                 jobs.push(Job {
@@ -300,7 +360,7 @@ impl HeMiPixApp {
         Ok(jobs)
     }
 
-    fn start(&mut self, ctx: &egui::Context) {
+    fn start(&mut self) {
         let jobs = match self.plan() {
             Ok(j) => j,
             Err(e) => return self.toast(e, Tone::Critical),
@@ -343,13 +403,12 @@ impl HeMiPixApp {
                 }
             }
         });
-        let wake = ctx.clone();
-        convert::run(jobs, self.s.options(), stop, inner_tx, move || {
-            wake.request_repaint()
+        convert::run(jobs, self.s.options(), stop, inner_tx, || {
+            DIRTY.store(true, Ordering::Relaxed)
         });
     }
 
-    fn poll(&mut self, ctx: &egui::Context) {
+    fn poll(&mut self) {
         while let Ok((id, ev)) = self.rx.try_recv() {
             match ev {
                 Event::Started(i) => {
@@ -473,7 +532,7 @@ impl HeMiPixApp {
             match r {
                 Ok(p) => {
                     let crop = self.items.get(ed.idx).and_then(|i| i.crop);
-                    ed.loaded(ctx, p, crop);
+                    ed.loaded(p, crop);
                 }
                 Err(e) => ed.error = Some(e),
             }
@@ -538,27 +597,22 @@ impl HeMiPixApp {
     }
 
     /// Asks on another thread what of the HEIC extensions is missing (the answer opens the dialog when something is).
-    fn check_deps(&self, ctx: &egui::Context) {
-        let (tx, ctx) = (self.deps_tx.clone(), ctx.clone());
+    fn check_deps(&self) {
+        let tx = self.deps_tx.clone();
         std::thread::spawn(move || {
             let _ = tx.send(deps::check());
-            ctx.request_repaint();
+            DIRTY.store(true, Ordering::Relaxed);
         });
     }
 
     /// The crop editor for photo `idx`; its preview is made on another thread.
-    fn open_editor(&mut self, ctx: &egui::Context, idx: usize) {
+    fn open_editor(&mut self, idx: usize) {
         let Some(item) = self.items.get(idx) else {
             return;
         };
         self.previews += 1;
         self.editor = Some(Editor::new(idx, self.previews));
-        let (src, tx, generation, ctx) = (
-            item.src.clone(),
-            self.preview_tx.clone(),
-            self.previews,
-            ctx.clone(),
-        );
+        let (src, tx, generation) = (item.src.clone(), self.preview_tx.clone(), self.previews);
         std::thread::spawn(move || {
             let r = convert::preview(&src, PREVIEW).map_err(|e| match e {
                 Fail::NoCodec => tr(
@@ -569,877 +623,873 @@ impl HeMiPixApp {
                 Fail::Msg(m) => m,
             });
             let _ = tx.send((generation, r));
-            ctx.request_repaint();
+            DIRTY.store(true, Ordering::Relaxed);
         });
     }
 
     /// Light / dark or the accent color changed (in Windows or in the settings of the app): the new colors at once.
-    fn follow_theme(&mut self, ctx: &egui::Context) {
+    fn follow_theme(&mut self, cx: &mut Context<Self>) -> bool {
         if self.theme_checked.elapsed() < Duration::from_secs(2) {
-            return;
+            return false;
         }
         self.theme_checked = Instant::now();
         let source = theme::read_source(self.look.theme);
-        if source != self.source {
-            self.source = source;
-            self.p = theme::palette(&source);
-            theme::apply(ctx, &self.p);
-            self.mica = theme::style_window(self.hwnd, &self.p, true);
+        if source == self.source {
+            return false;
         }
+        self.source = source;
+        self.p = theme::palette(&source);
+        theme::style_window(self.hwnd, &self.p);
+        apply_component_theme(&self.p, cx);
+        true
     }
 
-    /// The background of the window: transparent where Windows 11 shows Mica, else the colour of the theme.
-    fn backdrop(&self) -> egui::Color32 {
-        if self.mica {
-            egui::Color32::TRANSPARENT
-        } else {
-            self.p.bg
-        }
-    }
-
-    fn pick_files(&self) -> Option<Vec<PathBuf>> {
+    fn pick_files(&self, window: &Window) -> Option<Vec<PathBuf>> {
         rfd::FileDialog::new()
-            .set_parent(&Parent(self.hwnd))
+            .set_parent(window)
             .set_title(tr("Choose photos", "Vyber fotky"))
             .add_filter(tr("Photos", "Fotky"), convert::INPUTS)
             .pick_files()
     }
 
-    fn pick_folder(&self, title: &str) -> Option<PathBuf> {
+    fn pick_folder(&self, window: &Window, title: &str) -> Option<PathBuf> {
         rfd::FileDialog::new()
-            .set_parent(&Parent(self.hwnd))
+            .set_parent(window)
             .set_title(title)
             .pick_folder()
     }
 
+    /// A click that does `a`.
+    fn on(cx: &Context<Self>, a: Action) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+        cx.listener(move |this: &mut Self, _: &ClickEvent, window, cx| {
+            this.act(vec![a.clone()], window, cx)
+        })
+    }
+
+    /// A combo box (`which` as in `dropdown`); a choice runs `choose`, which may change the settings (saved then).
+    #[allow(clippy::too_many_arguments)]
+    fn combo(
+        &self,
+        cx: &Context<Self>,
+        which: u8,
+        id: &'static str,
+        current: usize,
+        items: &[&str],
+        width: f32,
+        choose: impl Fn(&mut Self, usize) -> Vec<Action> + 'static,
+    ) -> Div {
+        let open = self.dropdown == Some(which);
+        let choose = cx.listener(move |this: &mut Self, i: &usize, window, cx| {
+            let before = this.s.clone();
+            let mut acts = vec![Action::Dropdown(None)];
+            acts.extend(choose(this, *i));
+            if this.s != before {
+                this.save_settings();
+            }
+            this.act(acts, window, cx);
+        });
+        let close = cx.listener(|this: &mut Self, _: &MouseDownEvent, _, cx| {
+            this.dropdown = None;
+            cx.notify();
+        });
+        ui::dropdown(
+            id,
+            &self.p,
+            current,
+            items,
+            width,
+            open,
+            Self::on(cx, Action::Dropdown(if open { None } else { Some(which) })),
+            close,
+            move |i, window, cx| choose(&i, window, cx),
+        )
+    }
+
     // ------------------------------------------------------------------ the window
 
-    /// The title over the whole window, the About button on the right – as in HeMiUnlocker.
-    fn header(&self, ui: &mut egui::Ui, acts: &mut Vec<Action>) {
+    /// The title over the whole window, the settings button on the right – as in HeMiUnlocker.
+    fn header(&self, cx: &Context<Self>) -> Div {
         let p = self.p;
-        ui.horizontal(|ui| {
-            ui.set_min_height(40.0);
-            let back = self.about || self.editor.is_some();
-            if back {
-                let act = if self.editor.is_some() {
-                    Action::CropClose
-                } else {
-                    Action::About(false)
-                };
-                if Btn::new("")
+        let title = if self.about {
+            tr("Settings", "Nastavení")
+        } else if self.editor.is_some() {
+            tr("Crop", "Oříznout")
+        } else {
+            "HeMiPix"
+        };
+        let mut h = div()
+            .w_full()
+            .flex_none()
+            .h(px(40.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.0));
+        if self.about || self.editor.is_some() {
+            let back = if self.editor.is_some() {
+                Action::CropClose
+            } else {
+                Action::About(false)
+            };
+            h = h.child(
+                Btn::new("back", "")
                     .icon(glyph::BACK)
                     .subtle()
-                    .show(ui, &p)
-                    .clicked()
-                {
-                    acts.push(act);
-                }
-                ui.add_space(4.0);
-            }
-            let title = if self.about {
-                tr("Settings", "Nastavení")
-            } else if self.editor.is_some() {
-                tr("Crop", "Oříznout")
-            } else {
-                "HeMiPix"
-            };
-            ui.label(
-                RichText::new(title)
-                    .font(theme::display(28.0))
-                    .color(p.text),
+                    .render(&p, Self::on(cx, back)),
             );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if let Some(ed) = &self.editor {
-                    // the other photos without leaving the editor (the frame is kept)
-                    let n = self.items.len();
-                    let next = Btn::new("")
-                        .icon(glyph::NEXT)
-                        .subtle()
-                        .enabled(ed.idx + 1 < n)
-                        .tip(tr("Next photo", "Další fotka"));
-                    if next.show(ui, &p).clicked() {
-                        acts.push(Action::CropApply(Some(ed.idx + 1)));
-                    }
-                    ui.label(
-                        RichText::new(format!("{} / {}", ed.idx + 1, n))
-                            .size(13.0)
-                            .color(p.text2),
-                    );
-                    let prev = Btn::new("")
+        }
+        h = h.child(ui::title(title, p.text).flex_none());
+        if let Some(ed) = &self.editor {
+            // the other photos without leaving the editor (the frame is kept)
+            let n = self.items.len();
+            let name = self
+                .items
+                .get(ed.idx)
+                .and_then(|i| i.src.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            h = h
+                .child(div().w(px(12.0)))
+                .child(ui::line(name, 14.0, p.text2).flex_1())
+                .child(
+                    Btn::new("prev", "")
                         .icon(glyph::PREVIOUS)
                         .subtle()
                         .enabled(ed.idx > 0)
-                        .tip(tr("Previous photo", "Předchozí fotka"));
-                    if prev.show(ui, &p).clicked() {
-                        acts.push(Action::CropApply(ed.idx.checked_sub(1)));
-                    }
-                    ui.add_space(12.0);
-                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        if let Some(item) = self.items.get(ed.idx) {
-                            let name = item
-                                .src
-                                .file_name()
-                                .map(|n| n.to_string_lossy().into_owned())
-                                .unwrap_or_default();
-                            ui.add_space(8.0);
-                            ui.add(
-                                egui::Label::new(RichText::new(name).size(14.0).color(p.text2))
-                                    .truncate(),
-                            );
-                        }
-                    });
-                } else if !self.about
-                    && Btn::new("")
+                        .tip(tr("Previous photo", "Předchozí fotka"))
+                        .render(
+                            &p,
+                            Self::on(cx, Action::CropApply(ed.idx.checked_sub(1))),
+                        ),
+                )
+                .child(text(format!("{} / {}", ed.idx + 1, n), 13.0, p.text2).flex_none())
+                .child(
+                    Btn::new("next", "")
+                        .icon(glyph::NEXT)
+                        .subtle()
+                        .enabled(ed.idx + 1 < n)
+                        .tip(tr("Next photo", "Další fotka"))
+                        .render(&p, Self::on(cx, Action::CropApply(Some(ed.idx + 1)))),
+                );
+        } else {
+            h = h.child(div().flex_1());
+            if !self.about {
+                h = h.child(
+                    Btn::new("settings", "")
                         .icon(glyph::SETTINGS)
                         .subtle()
-                        .show(ui, &p)
-                        .clicked()
-                {
-                    acts.push(Action::About(true));
-                }
-            });
-        });
+                        .render(&p, Self::on(cx, Action::About(true))),
+                );
+            }
+        }
+        h
     }
 
-    fn about_page(&self, ui: &mut egui::Ui, acts: &mut Vec<Action>) {
+    fn about_page(&self, cx: &Context<Self>) -> Div {
         let p = self.p;
-        // what is set once (the switch was at the bottom of the window): the item in the menu of File Explorer
+        let on_off = (tr("On", "Zapnuto"), tr("Off", "Vypnuto"));
+        let mut page = div().w_full().flex().flex_col().gap(px(4.0));
         // the same at the top of every HeMi app: theme and language
-        section(ui, &p, tr("Appearance", "Vzhled"));
-        for (title, current, items, which) in [
+        page = page.child(section(&p, tr("Appearance", "Vzhled")));
+        let looks: [(u8, &str, usize, [&str; 3]); 2] = [
             (
+                0,
                 tr("Theme", "Motiv"),
-                self.look.theme,
+                self.look.theme as usize,
                 [
                     tr("Automatic", "Automaticky"),
                     tr("Light", "Světlý"),
                     tr("Dark", "Tmavý"),
                 ],
-                0,
             ),
             (
-                tr("Language", "Jazyk"),
-                self.look.language,
-                [tr("Automatic", "Automaticky"), "English", "Čeština"],
                 1,
-            ),
-        ] {
-            card(ui, &p, |ui| {
-                row_layout(ui, 44.0, |ui| {
-                    ui.label(RichText::new(title).size(14.0).color(p.text));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if let Some(i) =
-                            crate::widgets::dropdown(ui, &p, current as usize, &items, 220.0)
-                        {
-                            let mut l = self.look;
-                            if which == 0 {
-                                l.theme = i as u8;
-                            } else {
-                                l.language = i as u8;
-                            }
-                            acts.push(Action::SetLook(l));
-                        }
-                    });
-                });
-            });
-        }
-        ui.add_space(14.0);
-        section(ui, &p, tr("File Explorer", "Průzkumník souborů"));
-        card(ui, &p, |ui| {
-            row_layout(ui, 44.0, |ui| {
-                ui.label(
-                    RichText::new(tr("Context menu", "Kontextová nabídka"))
-                        .size(14.0)
-                        .color(p.text),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(if self.menu_on {
-                            tr("On", "Zapnuto")
-                        } else {
-                            tr("Off", "Vypnuto")
-                        })
-                        .size(14.0)
-                        .color(p.text),
-                    );
-                    if toggle(ui, &p, self.menu_on).clicked() {
-                        acts.push(Action::ToggleMenu);
-                    }
-                });
-            });
-        });
-        // Windows 11: the item is under "Show more options" – the full menu of Windows 10 offered instead
-        if self.win11 {
-            ui.add_space(4.0);
-            card(ui, &p, |ui| {
-                row_layout(ui, 44.0, |ui| {
-                    ui.label(RichText::new(tr("Full menu (as in Windows 10)", "Celá nabídka (jako ve Windows 10)")).size(14.0).color(p.text)).on_hover_text(tr(
-                        "All items at once, without “Show more options” – also those of other apps. For your account; applies after the next sign-in.",
-                        "Všechny položky hned, bez „Zobrazit další možnosti“ – i ty z jiných aplikací. Pro tvůj účet; projeví se po dalším přihlášení.",
-                    ));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(if self.classic_on {
-                                tr("On", "Zapnuto")
-                            } else {
-                                tr("Off", "Vypnuto")
-                            })
-                            .size(14.0)
-                            .color(p.text),
-                        );
-                        if toggle(ui, &p, self.classic_on).clicked() {
-                            acts.push(Action::ToggleClassic);
-                        }
-                    });
-                });
-            });
-        }
-        ui.add_space(14.0);
-        section(ui, &p, tr("Logging", "Logování"));
-        card(ui, &p, |ui| {
-            row_layout(ui, 44.0, |ui| {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(RichText::new(if self.s.logging { tr("On", "Zapnuto") } else { tr("Off", "Vypnuto") }).size(14.0).color(p.text));
-                    if toggle(ui, &p, self.s.logging).clicked() {
-                        acts.push(Action::ToggleLogging);
-                    }
-                    ui.add_space(8.0);
-                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        let detail = tr(
-                            "Conversions and errors, one log a day (the last week), no photo metadata",
-                            "Převody a chyby, jeden log za den (poslední týden), žádná metadata fotek",
-                        );
-                        two_lines(ui, &p, tr("Logging", "Logování"), detail);
-                    });
-                });
-            });
-        });
-        let files = [
-            (tr("Open log", "Otevřít log"), r"Logs\log-<day>.txt"),
-            (
-                tr("Open app folder", "Otevřít složku aplikace"),
-                r"%AppData%\HeMi\HeMiPix",
+                tr("Language", "Jazyk"),
+                self.look.language as usize,
+                [tr("Automatic", "Automaticky"), "English", "Čeština"],
             ),
         ];
-        match card(ui, &p, |ui| crate::widgets::button_row(ui, &p, &files)) {
-            Some(0) => acts.push(Action::OpenLog),
-            Some(_) => acts.push(Action::OpenSettingsFolder),
-            None => {}
+        for (which, label, current, items) in looks {
+            let look = self.look;
+            page = page.child(
+                card(&p).child(
+                    row(44.0)
+                        .child(ui::line(label.to_string(), 14.0, p.text).flex_1())
+                        .child(self.combo(
+                            cx,
+                            which,
+                            if which == 0 { "theme" } else { "language" },
+                            current,
+                            &items,
+                            220.0,
+                            move |_, i| {
+                                let mut l = look;
+                                if which == 0 {
+                                    l.theme = i as u8;
+                                } else {
+                                    l.language = i as u8;
+                                }
+                                vec![Action::SetLook(l)]
+                            },
+                        )),
+                ),
+            );
         }
-        ui.add_space(14.0);
-        section(ui, &p, tr("About", "O aplikaci"));
-        ui.spacing_mut().item_spacing.y = 4.0;
-        let value = |ui: &mut egui::Ui, label: &str, value: &str| {
-            card(ui, &p, |ui| {
-                row_layout(ui, 44.0, |ui| {
-                    ui.label(RichText::new(label).size(14.0).color(p.text));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(RichText::new(value).size(14.0).color(p.text2));
-                    });
-                });
-            });
-        };
-        value(ui, tr("Author", "Autor"), "Richard Hemala");
-        value(ui, tr("Version", "Verze"), env!("CARGO_PKG_VERSION"));
+        page = page.child(div().h(px(10.0)));
+        page = page.child(section(&p, tr("File Explorer", "Průzkumník souborů")));
+        page = page.child(ui::toggle_row(
+            "menu",
+            &p,
+            tr("Context menu", "Kontextová nabídka"),
+            None,
+            self.menu_on,
+            on_off,
+            Self::on(cx, Action::ToggleMenu),
+        ));
+        // Windows 11: the item is under "Show more options" – the full menu of Windows 10 offered instead
+        if self.win11 {
+            page = page.child(ui::toggle_row(
+                "classic",
+                &p,
+                tr("Full menu (as in Windows 10)", "Celá nabídka (jako ve Windows 10)"),
+                Some(tr(
+                    "All items at once, without “Show more options” – also those of other apps. For your account; applies after the next sign-in.",
+                    "Všechny položky hned, bez „Zobrazit další možnosti“ – i ty z jiných aplikací. Pro tvůj účet; projeví se po dalším přihlášení.",
+                )),
+                self.classic_on,
+                on_off,
+                Self::on(cx, Action::ToggleClassic),
+            ));
+        }
+        page = page.child(div().h(px(10.0)));
+        page = page.child(section(&p, tr("Logging", "Logování")));
+        page = page.child(
+            card(&p).child(
+                row(44.0)
+                    .child(ui::two_lines(
+                        &p,
+                        tr("Logging", "Logování"),
+                        tr(
+                            "Conversions and errors, one log a day (the last week), no photo metadata",
+                            "Převody a chyby, jeden log za den (poslední týden), žádná metadata fotek",
+                        ),
+                    ))
+                    .child(text(
+                        if self.s.logging { on_off.0 } else { on_off.1 },
+                        14.0,
+                        p.text,
+                    ))
+                    .child(ui::toggle(
+                        "logging",
+                        &p,
+                        self.s.logging,
+                        Self::on(cx, Action::ToggleLogging),
+                    )),
+            ),
+        );
+        let files: Vec<(SharedString, SharedString, ui::OnClick)> = vec![
+            (
+                tr("Open log", "Otevřít log").into(),
+                r"Logs\log-<day>.txt".into(),
+                Box::new(Self::on(cx, Action::OpenLog)),
+            ),
+            (
+                tr("Open app folder", "Otevřít složku aplikace").into(),
+                r"%AppData%\HeMi\HeMiPix".into(),
+                Box::new(Self::on(cx, Action::OpenSettingsFolder)),
+            ),
+        ];
+        page = page.child(card(&p).child(ui::button_row(&p, files)));
+        page = page.child(div().h(px(10.0)));
+        page = page.child(section(&p, tr("About", "O aplikaci")));
+        for (label, value) in [
+            (tr("Author", "Autor"), "Richard Hemala"),
+            (tr("Version", "Verze"), env!("CARGO_PKG_VERSION")),
+        ] {
+            page = page.child(
+                card(&p).child(
+                    row(44.0)
+                        .child(ui::line(label.to_string(), 14.0, p.text).flex_1())
+                        .child(text(value, 14.0, p.text2)),
+                ),
+            );
+        }
         // the links side by side in one card (they wrap when the window is narrow)
-        let mut links: Vec<(&str, &str, Action)> = vec![
+        let mut links: Vec<(SharedString, SharedString, ui::OnClick)> = vec![
             (
-                tr("GitHub", "GitHub"),
-                PROJECT,
-                Action::Open(format!("https://{PROJECT}")),
+                "GitHub".into(),
+                PROJECT.into(),
+                Box::new(Self::on(cx, Action::Open(format!("https://{PROJECT}")))),
             ),
             (
-                tr("What’s new", "Co je nového"),
-                RELEASES,
-                Action::Open(format!("https://{RELEASES}")),
+                tr("What’s new", "Co je nového").into(),
+                RELEASES.into(),
+                Box::new(Self::on(cx, Action::Open(format!("https://{RELEASES}")))),
             ),
             (
-                tr("Report a problem", "Nahlásit problém"),
-                CONTACT,
-                Action::Open(format!("https://{CONTACT}")),
+                tr("Report a problem", "Nahlásit problém").into(),
+                CONTACT.into(),
+                Box::new(Self::on(cx, Action::Open(format!("https://{CONTACT}")))),
             ),
-            (tr("Licenses", "Licence"), "", Action::OpenLicences),
+            (
+                tr("Licenses", "Licence").into(),
+                "".into(),
+                Box::new(Self::on(cx, Action::OpenLicences)),
+            ),
         ];
         // HeMi Launcher on this PC: the updates are its job
         if crate::launcher::exe().is_some() {
             links.insert(
                 2,
                 (
-                    "HeMi Launcher",
-                    tr("Updates", "Aktualizace"),
-                    Action::Launcher,
+                    "HeMi Launcher".into(),
+                    tr("Updates", "Aktualizace").into(),
+                    Box::new(Self::on(cx, Action::Launcher)),
                 ),
             );
         }
-        ui.add_space(10.0);
-        section(ui, &p, tr("Links", "Odkazy"));
-        let items: Vec<(&str, &str)> = links.iter().map(|(t, tip, _)| (*t, *tip)).collect();
-        if let Some(i) = card(ui, &p, |ui| crate::widgets::button_row(ui, &p, &items))
-            && let Some((_, _, act)) = links.into_iter().nth(i)
-        {
-            acts.push(act);
-        }
+        page = page.child(div().h(px(6.0)));
+        page = page.child(section(&p, tr("Links", "Odkazy")));
+        page.child(card(&p).child(ui::button_row(&p, links)))
     }
-    fn list(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Action>) {
+
+    /// The header of the list: "Photos", how many and how big, the buttons that add photos.
+    fn list_header(&self, cx: &Context<Self>) -> Div {
         let p = self.p;
         let busy = self.run.is_some();
-        ui.horizontal(|ui| {
-            ui.set_min_height(32.0);
-            ui.label(
-                RichText::new(tr("Photos", "Fotky"))
-                    .font(theme::semibold(14.0))
-                    .color(p.text),
-            );
-            if !self.items.is_empty() {
-                let total: u64 = self.items.iter().map(|i| i.size).sum();
-                ui.label(
-                    RichText::new(format!(
-                        "{} · {}",
-                        count(self.items.len()),
-                        size_text(total)
-                    ))
-                    .size(13.0)
-                    .color(p.text2),
-                );
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if !self.items.is_empty()
-                    && Btn::new("")
-                        .icon(glyph::DELETE)
-                        .subtle()
-                        .enabled(!busy)
-                        .tip(tr("Clear the list", "Vyprázdnit seznam"))
-                        .show(ui, &p)
-                        .clicked()
-                {
-                    acts.push(Action::Clear);
-                }
-                if Btn::new(tr("Folder…", "Složka…"))
+        let mut h = div()
+            .w_full()
+            .flex_none()
+            .h(px(32.0))
+            .mb(px(4.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .child(ui::semibold(tr("Photos", "Fotky"), 14.0, p.text).flex_none());
+        if !self.items.is_empty() {
+            let total: u64 = self.items.iter().map(|i| i.size).sum();
+            h = h.child(ui::line(
+                format!("{} · {}", count(self.items.len()), size_text(total)),
+                13.0,
+                p.text2,
+            ));
+        }
+        let add = Btn::new("add", tr("Add photos…", "Přidat fotky…"))
+            .icon(glyph::ADD)
+            .enabled(!busy);
+        let add = if self.items.is_empty() {
+            add.accent()
+        } else {
+            add
+        };
+        h = h
+            .child(div().flex_1())
+            .child(add.render(&p, Self::on(cx, Action::AddFiles)))
+            .child(
+                Btn::new("folder", tr("Folder…", "Složka…"))
                     .icon(glyph::FOLDER)
                     .enabled(!busy)
-                    .show(ui, &p)
-                    .clicked()
-                {
-                    acts.push(Action::AddFolder);
-                }
-                let add = Btn::new(tr("Add photos…", "Přidat fotky…"))
-                    .icon(glyph::ADD)
-                    .enabled(!busy);
-                let add = if self.items.is_empty() {
-                    add.accent()
-                } else {
-                    add
-                };
-                if add.show(ui, &p).clicked() {
-                    acts.push(Action::AddFiles);
-                }
-            });
-        });
-        ui.add_space(4.0);
-
-        if self.items.is_empty() {
-            self.empty(ui);
-            return;
+                    .render(&p, Self::on(cx, Action::AddFolder)),
+            );
+        if !self.items.is_empty() {
+            h = h.child(
+                Btn::new("clear", "")
+                    .icon(glyph::DELETE)
+                    .subtle()
+                    .enabled(!busy)
+                    .tip(tr("Clear the list", "Vyprázdnit seznam"))
+                    .render(&p, Self::on(cx, Action::Clear)),
+            );
         }
-        egui::Frame::new()
-            .fill(p.card)
-            .stroke(Stroke::new(1.0, p.card_stroke))
-            .corner_radius(CARD_RADIUS)
-            .inner_margin(Margin::symmetric(6, 6))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.set_min_height(ui.available_height());
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show_rows(ui, 48.0, self.items.len(), |ui, rows| {
-                        for i in rows {
-                            self.row(ui, i, busy, acts);
-                        }
-                    });
-            });
+        h
     }
 
-    fn row(&self, ui: &mut egui::Ui, i: usize, busy: bool, acts: &mut Vec<Action>) {
+    /// The photos: a card with a row for each (only the rows in sight are made), or the hint when there are none.
+    fn list(&self, cx: &Context<Self>) -> Div {
         let p = self.p;
+        let body = if self.items.is_empty() {
+            self.empty().into_any_element()
+        } else {
+            div()
+                .size_full()
+                .bg(p.card)
+                .border_1()
+                .border_color(p.card_stroke)
+                .rounded(px(ui::CARD_RADIUS))
+                .p(px(6.0))
+                .child(
+                    uniform_list(
+                        "photos",
+                        self.items.len(),
+                        cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
+                            range.map(|i| this.row(i, cx)).collect::<Vec<_>>()
+                        }),
+                    )
+                    .size_full()
+                    .track_scroll(&self.list_scroll),
+                )
+                .into_any_element()
+        };
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(self.list_header(cx))
+            .child(div().flex_1().min_h_0().child(body))
+    }
+
+    fn row(&self, i: usize, cx: &Context<Self>) -> Stateful<Div> {
+        let p = self.p;
+        let busy = self.run.is_some();
         let item = &self.items[i];
         let name = item
             .src
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let w = ui.available_width();
-        ui.allocate_ui_with_layout(vec2(w, 48.0), Layout::left_to_right(Align::Center), |ui| {
-            ui.set_min_size(vec2(w, 48.0));
-            ui.add_space(4.0);
-            let (g, color) = match &item.state {
-                State::Waiting | State::Working => (glyph::PHOTO, p.text2),
-                State::Done(_) => (glyph::COMPLETED, p.success),
-                State::Skipped => (glyph::WARNING, p.caution),
-                State::Failed(_) => (glyph::ERROR, p.critical),
-            };
-            if matches!(item.state, State::Working) {
-                let (r, _) = ui.allocate_exact_size(vec2(32.0, 32.0), egui::Sense::hover());
-                egui::Spinner::new()
-                    .size(18.0)
-                    .color(p.accent_text)
-                    .paint_at(
-                        ui,
-                        egui::Rect::from_center_size(r.center(), vec2(18.0, 18.0)),
-                    );
+        let (g, color) = match &item.state {
+            State::Waiting | State::Working => (glyph::PHOTO, p.text2),
+            State::Done(_) => (glyph::COMPLETED, p.success),
+            State::Skipped => (glyph::WARNING, p.caution),
+            State::Failed(_) => (glyph::ERROR, p.critical),
+        };
+        let icon = div()
+            .flex_none()
+            .size(px(32.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(if matches!(item.state, State::Working) {
+                ui::spinner(&p, 18.0).into_any_element()
             } else {
-                glyph_box(ui, g, 18.0, color);
+                ui::glyph_el(g, 18.0, color).into_any_element()
+            });
+        let cropped = if item.crop.is_some() {
+            tr("Cropped · ", "Oříznuto · ")
+        } else {
+            ""
+        };
+        let detail = match &item.state {
+            State::Done(d) => format!(
+                "→ {} · {} × {}{}",
+                d.out
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                d.width,
+                d.height,
+                d.note.map(|n| format!(" · {n}")).unwrap_or_default()
+            ),
+            State::Failed(e) => e.clone(),
+            _ => format!(
+                "{cropped}{}",
+                item.src
+                    .parent()
+                    .map(|d| d.display().to_string())
+                    .unwrap_or_default()
+            ),
+        };
+        let detail_color = if matches!(item.state, State::Failed(_)) {
+            p.critical
+        } else {
+            p.text2
+        };
+        let names = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(1.0))
+            .child(ui::line(name, 14.0, p.text))
+            .child(ui::line(detail, 12.0, detail_color));
+        // the result on the right
+        let result = match &item.state {
+            State::Done(d) => {
+                let less = 100.0 - d.out_size as f64 * 100.0 / d.in_size.max(1) as f64;
+                let pct = if less >= 0.5 {
+                    format!("−{}", percent(&format!("{less:.0}")))
+                } else {
+                    format!("+{}", percent(&format!("{:.0}", -less)))
+                };
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(8.0))
+                    .child(text(
+                        format!("{} → {}", size_text(d.in_size), size_text(d.out_size)),
+                        13.0,
+                        p.text2,
+                    ))
+                    .child(ui::semibold(
+                        pct,
+                        13.0,
+                        if less >= 0.5 { p.success } else { p.text2 },
+                    ))
             }
-            ui.add_space(4.0);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if !busy
-                    && Btn::new("")
+            State::Working => text(tr("Converting…", "Převádím…"), 13.0, p.accent_text),
+            State::Skipped => text(
+                tr("Skipped – the file exists", "Přeskočeno – soubor už existuje"),
+                13.0,
+                p.caution,
+            ),
+            _ => text(size_text(item.size), 13.0, p.text2),
+        };
+        let mut r = div()
+            .id(("row", i))
+            .w_full()
+            .h(px(48.0))
+            .pl(px(4.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.0))
+            .child(icon)
+            .child(names)
+            .child(div().w(px(8.0)))
+            .child(result.flex_none())
+            .child(div().w(px(2.0)));
+        if let State::Done(d) = &item.state {
+            r = r.child(
+                Btn::new(("show", i), "")
+                    .icon(glyph::OPEN_FOLDER)
+                    .subtle()
+                    .tip(tr(
+                        "Show in File Explorer",
+                        "Zobrazit v Průzkumníkovi souborů",
+                    ))
+                    .render(&p, Self::on(cx, Action::ShowFile(d.out.clone()))),
+            );
+        }
+        if !busy {
+            let tip = if item.crop.is_some() {
+                tr("Cropped – change the crop", "Oříznuto – změnit ořez")
+            } else {
+                tr("Crop", "Oříznout")
+            };
+            let crop = Btn::new(("crop", i), "").icon(glyph::CROP).subtle().tip(tip);
+            let crop = if item.crop.is_some() {
+                crop.tint(p.accent_text)
+            } else {
+                crop
+            };
+            r = r
+                .child(crop.render(&p, Self::on(cx, Action::Crop(i))))
+                .child(
+                    Btn::new(("remove", i), "")
                         .icon(glyph::CLOSE)
                         .subtle()
                         .tip(tr("Remove from the list", "Odebrat ze seznamu"))
-                        .show(ui, &p)
-                        .clicked()
-                {
-                    acts.push(Action::Remove(i));
-                }
-                if !busy {
-                    let tip = if item.crop.is_some() {
-                        tr("Cropped – change the crop", "Oříznuto – změnit ořez")
-                    } else {
-                        tr("Crop", "Oříznout")
-                    };
-                    let crop = Btn::new("").icon(glyph::CROP).subtle().tip(tip);
-                    let crop = if item.crop.is_some() {
-                        crop.tint(p.accent_text)
-                    } else {
-                        crop
-                    };
-                    if crop.show(ui, &p).clicked() {
-                        acts.push(Action::Crop(i));
-                    }
-                }
-                if let State::Done(d) = &item.state
-                    && Btn::new("")
-                        .icon(glyph::OPEN_FOLDER)
-                        .subtle()
-                        .tip(tr(
-                            "Show in File Explorer",
-                            "Zobrazit v Průzkumníkovi souborů",
-                        ))
-                        .show(ui, &p)
-                        .clicked()
-                {
-                    acts.push(Action::ShowFile(d.out.clone()));
-                }
-                ui.add_space(6.0);
-                // the result on the right
-                match &item.state {
-                    State::Done(d) => {
-                        let less = 100.0 - d.out_size as f64 * 100.0 / d.in_size.max(1) as f64;
-                        let pct = if less >= 0.5 {
-                            format!("−{}", percent(&format!("{less:.0}")))
-                        } else {
-                            format!("+{}", percent(&format!("{:.0}", -less)))
-                        };
-                        ui.label(
-                            RichText::new(pct)
-                                .font(theme::semibold(13.0))
-                                .color(if less >= 0.5 { p.success } else { p.text2 }),
-                        );
-                        ui.label(
-                            RichText::new(format!(
-                                "{} → {}",
-                                size_text(d.in_size),
-                                size_text(d.out_size)
-                            ))
-                            .size(13.0)
-                            .color(p.text2),
-                        );
-                    }
-                    State::Working => {
-                        ui.label(
-                            RichText::new(tr("Converting…", "Převádím…"))
-                                .size(13.0)
-                                .color(p.accent_text),
-                        );
-                    }
-                    State::Skipped => {
-                        ui.label(
-                            RichText::new(tr(
-                                "Skipped – the file exists",
-                                "Přeskočeno – soubor už existuje",
-                            ))
-                            .size(13.0)
-                            .color(p.caution),
-                        );
-                    }
-                    _ => {
-                        ui.label(
-                            RichText::new(size_text(item.size))
-                                .size(13.0)
-                                .color(p.text2),
-                        );
-                    }
-                }
-                ui.add_space(12.0);
-                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    let cropped = if item.crop.is_some() {
-                        tr("Cropped · ", "Oříznuto · ")
-                    } else {
-                        ""
-                    };
-                    let detail = match &item.state {
-                        State::Done(d) => format!(
-                            "→ {} · {} × {}{}",
-                            d.out
-                                .file_name()
-                                .map(|n| n.to_string_lossy().into_owned())
-                                .unwrap_or_default(),
-                            d.width,
-                            d.height,
-                            d.note.map(|n| format!(" · {n}")).unwrap_or_default()
-                        ),
-                        State::Failed(e) => e.clone(),
-                        _ => format!(
-                            "{cropped}{}",
-                            item.src
-                                .parent()
-                                .map(|d| d.display().to_string())
-                                .unwrap_or_default()
-                        ),
-                    };
-                    let detail_color = if matches!(item.state, State::Failed(_)) {
-                        p.critical
-                    } else {
-                        p.text2
-                    };
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 1.0;
-                        ui.add(
-                            egui::Label::new(RichText::new(name).size(14.0).color(p.text))
-                                .truncate(),
-                        );
-                        ui.add(
-                            egui::Label::new(RichText::new(detail).size(12.0).color(detail_color))
-                                .truncate(),
-                        );
-                    });
-                });
-            });
-        });
+                        .render(&p, Self::on(cx, Action::Remove(i))),
+                );
+        }
+        r
     }
 
-    fn empty(&self, ui: &mut egui::Ui) {
+    fn empty(&self) -> Div {
         let p = self.p;
-        let r = ui.available_rect_before_wrap();
-        ui.painter().rect_stroke(
-            r.shrink(1.0),
-            CARD_RADIUS,
-            Stroke::new(1.0, p.card_stroke),
-            StrokeKind::Inside,
-        );
-        ui.allocate_rect(r, egui::Sense::hover());
-        let c = r.center();
-        let painter = ui.painter();
-        painter.text(
-            c - vec2(0.0, 44.0),
-            Align2::CENTER_CENTER,
-            glyph::PHOTO,
-            theme::icon(44.0),
-            p.text3,
-        );
-        painter.text(
-            c + vec2(0.0, 8.0),
-            Align2::CENTER_CENTER,
-            tr(
-                "Drop photos or folders here",
-                "Přetáhni sem fotky nebo složky",
-            ),
-            theme::semibold(16.0),
-            p.text,
-        );
-        let hint = tr(
-            "To JPG, PNG, WebP or TIFF – all at once.",
-            "Na JPG, PNG, WebP nebo TIFF – všechny najednou.",
-        );
-        painter.text(
-            c + vec2(0.0, 34.0),
-            Align2::CENTER_CENTER,
-            hint,
-            theme::body(13.0),
-            p.text2,
-        );
+        div()
+            .size_full()
+            .border_1()
+            .border_color(p.card_stroke)
+            .rounded(px(ui::CARD_RADIUS))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .child(ui::glyph_el(glyph::PHOTO, 44.0, p.text3))
+            .child(div().h(px(18.0)))
+            .child(ui::semibold(
+                tr("Drop photos or folders here", "Přetáhni sem fotky nebo složky"),
+                16.0,
+                p.text,
+            ))
+            .child(div().h(px(8.0)))
+            .child(text(
+                tr(
+                    "To JPG, PNG, WebP or TIFF – all at once.",
+                    "Na JPG, PNG, WebP nebo TIFF – všechny najednou.",
+                ),
+                13.0,
+                p.text2,
+            ))
     }
 
     /// The settings on the right: quality, where to save, what to do with an existing file, metadata.
-    fn settings(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Action>) {
+    fn settings(&self, window: &Window, cx: &Context<Self>) -> Div {
         let p = self.p;
-        let before = self.s.clone();
         let busy = self.run.is_some();
-        ui.add_enabled_ui(!busy, |ui| {
-            ui.spacing_mut().item_spacing.y = 4.0;
-            let width = ui.available_width();
-            let control = 168.0;
-
-            ui.horizontal(|ui| {
-                ui.set_min_height(32.0);
-                ui.label(
-                    RichText::new(tr("Result", "Výsledek"))
-                        .font(theme::semibold(14.0))
-                        .color(p.text),
-                );
-            });
-            ui.add_space(4.0);
-            card(ui, &p, |ui| {
-                row_layout(ui, 36.0, |ui| {
-                    two_lines(
-                        ui,
+        let control = 168.0;
+        let mut s = div().w_full().flex().flex_col().gap(px(4.0));
+        s = s.child(
+            div()
+                .h(px(32.0))
+                .mb(px(4.0))
+                .flex()
+                .items_center()
+                .child(ui::semibold(tr("Result", "Výsledek"), 14.0, p.text)),
+        );
+        let formats: Vec<&str> = Format::ALL.iter().map(|f| f.label()).collect();
+        let cur = Format::ALL
+            .iter()
+            .position(|&f| f == self.s.format)
+            .unwrap_or(0);
+        s = s.child(
+            card(&p).child(
+                row(36.0)
+                    .child(ui::two_lines(
                         &p,
                         tr("Format", "Formát"),
-                        tr(
-                            "What the photos are converted to",
-                            "Na co se fotky převedou",
-                        ),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let items: Vec<&str> = Format::ALL.iter().map(|f| f.label()).collect();
-                        let cur = Format::ALL
-                            .iter()
-                            .position(|&f| f == self.s.format)
-                            .unwrap_or(0);
-                        if let Some(i) = dropdown(ui, &p, cur, &items, control) {
-                            self.s.format = Format::ALL[i];
-                        }
-                    });
-                });
-            });
-            card(ui, &p, |ui| {
-                if self.s.format.lossy() {
-                    row_layout(ui, 32.0, |ui| {
-                        ui.label(
-                            RichText::new(tr("Quality", "Kvalita"))
-                                .size(14.0)
-                                .color(p.text),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(
-                                RichText::new(self.s.quality.to_string())
-                                    .font(theme::semibold(14.0))
-                                    .color(p.text),
-                            );
-                        });
-                    });
-                    slider(ui, &p, &mut self.s.quality, 30..=100, width - 30.0);
-                    let hint = match self.s.quality {
-                        0..=59 => tr(
-                            "Small file, visibly worse picture",
-                            "Malý soubor, viditelně horší obraz",
-                        ),
-                        60..=79 => tr(
-                            "Smaller file, good for sharing",
-                            "Menší soubor, dobré na sdílení",
-                        ),
-                        80..=90 => tr(
-                            "Hard to tell from the original",
-                            "Od originálu skoro k nerozeznání",
-                        ),
-                        _ => tr("Best picture, bigger file", "Nejlepší obraz, větší soubor"),
-                    };
-                    ui.label(RichText::new(hint).size(12.0).color(p.text2));
-                } else {
-                    row_layout(ui, 36.0, |ui| {
-                        two_lines(
-                            ui,
-                            &p,
-                            tr("Quality", "Kvalita"),
-                            tr(
-                                "Lossless – every pixel stays, the files are bigger",
-                                "Bezztrátově – zůstane každý pixel, soubory jsou větší",
-                            ),
-                        );
-                    });
+                        tr("What the photos are converted to", "Na co se fotky převedou"),
+                    ))
+                    .child(
+                        self.combo(cx, 2, "format", cur, &formats, control, |this, i| {
+                            this.s.format = Format::ALL[i];
+                            Vec::new()
+                        }),
+                    ),
+            ),
+        );
+        if self.s.format.lossy() {
+            let hint = match self.s.quality {
+                0..=59 => tr(
+                    "Small file, visibly worse picture",
+                    "Malý soubor, viditelně horší obraz",
+                ),
+                60..=79 => tr(
+                    "Smaller file, good for sharing",
+                    "Menší soubor, dobré na sdílení",
+                ),
+                80..=90 => tr(
+                    "Hard to tell from the original",
+                    "Od originálu skoro k nerozeznání",
+                ),
+                _ => tr("Best picture, bigger file", "Nejlepší obraz, větší soubor"),
+            };
+            let change = cx.listener(|this: &mut Self, v: &u8, _, cx| {
+                if this.s.quality != *v {
+                    this.s.quality = *v;
+                    this.save_settings();
+                    cx.notify();
                 }
             });
-
-            ui.add_space(18.0);
-            section(ui, &p, tr("Saving", "Ukládání"));
-            card(ui, &p, |ui| {
-                row_layout(ui, 36.0, |ui| {
-                    ui.label(
-                        RichText::new(tr("Save to", "Uložit"))
-                            .size(14.0)
-                            .color(p.text),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let folder = self.s.format.label().to_uppercase();
-                        let beside = if i18n::cz() {
-                            format!("Do složky „{folder}“")
-                        } else {
-                            format!("Folder “{folder}”")
-                        };
-                        let items = [
-                            tr("Next to the photos", "Vedle fotek"),
-                            beside.as_str(),
-                            tr("A chosen folder", "Do vybrané složky"),
-                        ];
-                        let cur = match self.s.output {
-                            Output::Same => 0,
-                            Output::Subfolder => 1,
-                            Output::Folder => 2,
-                        };
-                        match dropdown(ui, &p, cur, &items, control) {
-                            Some(0) => self.s.output = Output::Same,
-                            Some(1) => self.s.output = Output::Subfolder,
-                            Some(_) => acts.push(Action::PickOutput),
-                            None => {}
-                        }
-                    });
-                });
-                if self.s.output == Output::Folder
-                    && let Some(f) = &self.s.folder
-                {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(f.display().to_string())
-                                .size(12.0)
-                                .color(p.text2),
-                        )
-                        .truncate(),
-                    );
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        if Btn::new(tr("Change…", "Změnit…")).show(ui, &p).clicked() {
-                            acts.push(Action::PickOutput);
-                        }
-                    });
-                }
-            });
-            card(ui, &p, |ui| {
-                row_layout(ui, 36.0, |ui| {
-                    ui.label(
-                        RichText::new(tr("If the file exists", "Když soubor už existuje"))
-                            .size(14.0)
-                            .color(p.text),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let items = [
-                            tr("Add a number", "Přidat číslo"),
-                            tr("Replace it", "Nahradit"),
-                            tr("Skip the photo", "Fotku přeskočit"),
-                        ];
-                        let cur = match self.s.existing {
-                            Existing::Number => 0,
-                            Existing::Replace => 1,
-                            Existing::Skip => 2,
-                        };
-                        if let Some(i) = dropdown(ui, &p, cur, &items, control) {
-                            self.s.existing =
-                                [Existing::Number, Existing::Replace, Existing::Skip][i];
-                        }
-                    });
-                });
-            });
-            card(ui, &p, |ui| {
-                row_layout(ui, 36.0, |ui| {
-                    // one choice: everything, everything but the location, or nothing (TIFF gets none)
-                    let detail =
-                        if self.s.format.has_exif() && self.s.keep_exif && self.s.remove_gps {
-                            // only the GPS block goes: the serial numbers, the owner's name and the MakerNote stay
-                            tr(
-                                "Camera serial numbers stay",
-                                "Sériová čísla fotoaparátu zůstanou",
-                            )
-                        } else if self.s.format.has_exif() {
-                            tr("Date, camera, location", "Datum, fotoaparát, poloha")
-                        } else {
-                            tr("Not carried into TIFF", "Do TIFFu se nepřenášejí")
-                        };
-                    two_lines(ui, &p, tr("Metadata", "Metadata"), detail);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let items = [
-                            tr("Keep all", "Ponechat vše"),
-                            tr("Without location", "Bez polohy"),
-                            tr("Remove", "Odstranit"),
-                        ];
-                        let cur = match (self.s.keep_exif, self.s.remove_gps) {
-                            (false, _) => 2,
-                            (true, true) => 1,
-                            (true, false) => 0,
-                        };
-                        if let Some(i) = dropdown(ui, &p, cur, &items, control) {
-                            (self.s.keep_exif, self.s.remove_gps) =
-                                [(true, false), (true, true), (false, false)][i];
-                        }
-                    });
-                });
-            });
-        });
-        if self.s != before {
-            self.save_settings();
+            s = s.child(
+                card(&p)
+                    .child(
+                        row(32.0)
+                            .child(ui::line(tr("Quality", "Kvalita"), 14.0, p.text).flex_1())
+                            .child(ui::semibold(self.s.quality.to_string(), 14.0, p.text)),
+                    )
+                    .child(ui::slider(
+                        "quality",
+                        &p,
+                        self.s.quality,
+                        30..=100,
+                        // the panel less its margins and the padding of the card
+                        374.0 - 8.0 - 28.0 - 30.0 - 2.0,
+                        &self.slider_focus,
+                        window,
+                        move |v, window, cx| change(&v, window, cx),
+                    ))
+                    .child(text(hint, 12.0, p.text2)),
+            );
+        } else {
+            s = s.child(
+                card(&p).child(row(36.0).child(ui::two_lines(
+                    &p,
+                    tr("Quality", "Kvalita"),
+                    tr(
+                        "Lossless – every pixel stays, the files are bigger",
+                        "Bezztrátově – zůstane každý pixel, soubory jsou větší",
+                    ),
+                ))),
+            );
         }
+        s = s.child(div().h(px(14.0)));
+        s = s.child(section(&p, tr("Saving", "Ukládání")));
+        let folder = self.s.format.label().to_uppercase();
+        let beside = if i18n::cz() {
+            format!("Do složky „{folder}“")
+        } else {
+            format!("Folder “{folder}”")
+        };
+        let outputs = [
+            tr("Next to the photos", "Vedle fotek"),
+            beside.as_str(),
+            tr("A chosen folder", "Do vybrané složky"),
+        ];
+        let cur = match self.s.output {
+            Output::Same => 0,
+            Output::Subfolder => 1,
+            Output::Folder => 2,
+        };
+        let mut save_to = card(&p).child(
+            row(36.0)
+                .child(ui::line(tr("Save to", "Uložit"), 14.0, p.text).flex_1())
+                .child(
+                    self.combo(cx, 3, "output", cur, &outputs, control, |this, i| {
+                        match i {
+                            0 => this.s.output = Output::Same,
+                            1 => this.s.output = Output::Subfolder,
+                            _ => return vec![Action::PickOutput],
+                        }
+                        Vec::new()
+                    }),
+                ),
+        );
+        if self.s.output == Output::Folder
+            && let Some(f) = &self.s.folder
+        {
+            save_to = save_to
+                .child(ui::line(f.display().to_string(), 12.0, p.text2))
+                .child(
+                    div().pt(px(4.0)).pb(px(2.0)).flex().child(
+                        Btn::new("change", tr("Change…", "Změnit…"))
+                            .render(&p, Self::on(cx, Action::PickOutput)),
+                    ),
+                );
+        }
+        s = s.child(save_to);
+        let existing = [
+            tr("Add a number", "Přidat číslo"),
+            tr("Replace it", "Nahradit"),
+            tr("Skip the photo", "Fotku přeskočit"),
+        ];
+        let cur = match self.s.existing {
+            Existing::Number => 0,
+            Existing::Replace => 1,
+            Existing::Skip => 2,
+        };
+        s = s.child(
+            card(&p).child(
+                row(36.0)
+                    .child(
+                        text(
+                            tr("If the file exists", "Když soubor už existuje"),
+                            14.0,
+                            p.text,
+                        )
+                        .flex_1()
+                        .min_w_0(),
+                    )
+                    .child(
+                        self.combo(cx, 4, "existing", cur, &existing, control, |this, i| {
+                            this.s.existing =
+                                [Existing::Number, Existing::Replace, Existing::Skip][i];
+                            Vec::new()
+                        }),
+                    ),
+            ),
+        );
+        // one choice: everything, everything but the location, or nothing (TIFF gets none)
+        let detail = if self.s.format.has_exif() && self.s.keep_exif && self.s.remove_gps {
+            // only the GPS block goes: the serial numbers, the owner's name and the MakerNote stay
+            tr(
+                "Camera serial numbers stay",
+                "Sériová čísla fotoaparátu zůstanou",
+            )
+        } else if self.s.format.has_exif() {
+            tr("Date, camera, location", "Datum, fotoaparát, poloha")
+        } else {
+            tr("Not carried into TIFF", "Do TIFFu se nepřenášejí")
+        };
+        let metadata = [
+            tr("Keep all", "Ponechat vše"),
+            tr("Without location", "Bez polohy"),
+            tr("Remove", "Odstranit"),
+        ];
+        let cur = match (self.s.keep_exif, self.s.remove_gps) {
+            (false, _) => 2,
+            (true, true) => 1,
+            (true, false) => 0,
+        };
+        s = s.child(
+            card(&p).child(
+                row(36.0)
+                    .child(ui::two_lines(&p, tr("Metadata", "Metadata"), detail))
+                    .child(
+                        self.combo(cx, 5, "metadata", cur, &metadata, control, |this, i| {
+                            (this.s.keep_exif, this.s.remove_gps) =
+                                [(true, false), (true, true), (false, false)][i];
+                            Vec::new()
+                        }),
+                    ),
+            ),
+        );
+        // while photos are converted the settings stay as they are
+        div()
+            .relative()
+            .w_full()
+            .child(s.when(busy, |d| d.opacity(0.5)))
+            .when(busy, |d| {
+                d.child(div().id("settings-busy").absolute().inset_0().occlude())
+            })
     }
 
-    /// The bottom: notes, then the File Explorer switch on the left (as in HeMiUnlocker) and the work on the right.
-    fn footer(&self, ui: &mut egui::Ui, acts: &mut Vec<Action>) {
+    /// The bottom: notes, the progress or what the last conversion saved, and the work on the right.
+    fn footer(&self, cx: &Context<Self>) -> Div {
         let p = self.p;
+        let mut f = div()
+            .w_full()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .px(px(28.0))
+            .pt(px(10.0))
+            .pb(px(16.0));
         if self.no_codec {
-            info_bar(
-                ui,
-                &p,
-                Tone::Caution,
-                tr(
-                    "Windows cannot read HEIC yet: it needs two free extensions from the Microsoft Store.",
-                    "Windows zatím neumí číst HEIC: potřebuje dvě bezplatná rozšíření z Microsoft Storu.",
-                ),
-                None,
-            );
-            ui.horizontal(|ui| {
-                if Btn::new(tr("Install the extensions…", "Nainstalovat rozšíření…"))
-                    .icon(glyph::ADD)
-                    .accent()
-                    .show(ui, &p)
-                    .clicked()
-                {
-                    acts.push(Action::ShowDeps);
-                }
-                if Btn::new(tr("Hide", "Skrýt"))
-                    .subtle()
-                    .show(ui, &p)
-                    .clicked()
-                {
-                    acts.push(Action::DismissCodec);
-                }
-            });
-            ui.add_space(8.0);
-        }
-        if let Some(t) = &self.toast
-            && toast(ui.ctx(), &p, t.tone, &t.text, 20.0)
-        {
-            acts.push(Action::DismissToast);
+            f = f
+                .child(ui::info_bar(
+                    &p,
+                    Tone::Caution,
+                    tr(
+                        "Windows cannot read HEIC yet: it needs two free extensions from the Microsoft Store.",
+                        "Windows zatím neumí číst HEIC: potřebuje dvě bezplatná rozšíření z Microsoft Storu.",
+                    ),
+                ))
+                .child(
+                    div()
+                        .pt(px(6.0))
+                        .pb(px(8.0))
+                        .flex()
+                        .flex_row()
+                        .gap(px(8.0))
+                        .child(
+                            Btn::new(
+                                "deps",
+                                tr("Install the extensions…", "Nainstalovat rozšíření…"),
+                            )
+                            .icon(glyph::ADD)
+                            .accent()
+                            .render(&p, Self::on(cx, Action::ShowDeps)),
+                        )
+                        .child(
+                            Btn::new("hide", tr("Hide", "Skrýt"))
+                                .subtle()
+                                .render(&p, Self::on(cx, Action::DismissCodec)),
+                        ),
+                );
         }
         // the progress, or what the last conversion saved
         if let Some(run) = &self.run {
             let t = tr("Converting {a} of {b}…", "Převádím {a} z {b}…")
                 .replace("{a}", &(run.finished + 1).min(run.total).to_string())
                 .replace("{b}", &run.total.to_string());
-            ui.label(RichText::new(t).size(13.0).color(p.text));
-            ui.add_space(4.0);
-            progress(
-                ui,
-                &p,
-                run.finished as f32 / run.total.max(1) as f32,
-                ui.available_width(),
-            );
-            ui.add_space(10.0);
+            f = f
+                .child(text(t, 13.0, p.text))
+                .child(div().h(px(4.0)))
+                .child(ui::progress(
+                    &p,
+                    run.finished as f32 / run.total.max(1) as f32,
+                ))
+                .child(div().h(px(10.0)));
         } else {
             let done: Vec<&Done> = self
                 .items
                 .iter()
-                .filter_map(|i| {
-                    if let State::Done(d) = &i.state {
-                        Some(d)
-                    } else {
-                        None
-                    }
+                .filter_map(|i| match &i.state {
+                    State::Done(d) => Some(d),
+                    _ => None,
                 })
                 .collect();
             if !done.is_empty() {
@@ -1448,245 +1498,370 @@ impl HeMiPixApp {
                     done.iter().map(|d| d.out_size).sum::<u64>(),
                 );
                 let less = 100.0 - b as f64 * 100.0 / a.max(1) as f64;
-                ui.horizontal(|ui| {
-                    // Czech: the verb agrees with the count ("Převedena 1 fotka", "Převedeny 3 fotky", "Převedeno 5 fotek")
-                    let t = tr("{n} converted · {a} → {b}", "{verb} {n} · {a} → {b}")
-                        .replace(
-                            "{verb}",
-                            i18n::plural(done.len(), "Převedena", "Převedeny", "Převedeno"),
-                        )
-                        .replace("{n}", &count(done.len()))
-                        .replace("{a}", &size_text(a))
-                        .replace("{b}", &size_text(b));
-                    ui.label(RichText::new(t).size(13.0).color(p.text));
-                    if less >= 0.5 {
-                        ui.label(
-                            RichText::new(format!("(−{})", percent(&format!("{less:.0}"))))
-                                .font(theme::semibold(13.0))
-                                .color(p.success),
-                        );
-                    }
-                });
-                ui.add_space(6.0);
+                // Czech: the verb agrees with the count ("Převedena 1 fotka", "Převedeny 3 fotky", "Převedeno 5 fotek")
+                let t = tr("{n} converted · {a} → {b}", "{verb} {n} · {a} → {b}")
+                    .replace(
+                        "{verb}",
+                        i18n::plural(done.len(), "Převedena", "Převedeny", "Převedeno"),
+                    )
+                    .replace("{n}", &count(done.len()))
+                    .replace("{a}", &size_text(a))
+                    .replace("{b}", &size_text(b));
+                f = f.child(
+                    div()
+                        .pb(px(6.0))
+                        .flex()
+                        .flex_row()
+                        .gap(px(6.0))
+                        .child(text(t, 13.0, p.text))
+                        .when(less >= 0.5, |d| {
+                            d.child(ui::semibold(
+                                format!("(−{})", percent(&format!("{less:.0}"))),
+                                13.0,
+                                p.success,
+                            ))
+                        }),
+                );
             }
         }
-        ui.horizontal(|ui| {
-            ui.set_min_height(32.0);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if self.run.is_some() {
-                    if Btn::new(tr("Stop", "Zastavit"))
-                        .icon(glyph::STOP)
-                        .show(ui, &p)
-                        .clicked()
-                    {
-                        acts.push(Action::Stop);
-                    }
-                    return;
-                }
-                let pending = self.pending();
-                let label = if pending > 0 {
-                    tr("Convert {n}", "Převést {n}").replace("{n}", &count_object(pending))
-                } else {
-                    tr("Convert", "Převést").to_string()
-                };
-                if Btn::new(&label)
+        let mut buttons = div()
+            .h(px(32.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_end()
+            .gap(px(8.0));
+        if self.run.is_some() {
+            buttons = buttons.child(
+                Btn::new("stop", tr("Stop", "Zastavit"))
+                    .icon(glyph::STOP)
+                    .render(&p, Self::on(cx, Action::Stop)),
+            );
+        } else {
+            if self.last_out.is_some() {
+                buttons = buttons.child(
+                    Btn::new("open", tr("Open folder", "Otevřít složku"))
+                        .icon(glyph::OPEN_FOLDER)
+                        .render(&p, Self::on(cx, Action::OpenOutput)),
+                );
+            }
+            let pending = self.pending();
+            let label = if pending > 0 {
+                tr("Convert {n}", "Převést {n}").replace("{n}", &count_object(pending))
+            } else {
+                tr("Convert", "Převést").to_string()
+            };
+            buttons = buttons.child(
+                Btn::new("convert", label)
                     .icon(glyph::CHECK)
                     .accent()
                     .enabled(pending > 0)
-                    .show(ui, &p)
-                    .clicked()
-                {
-                    acts.push(Action::Convert);
-                }
-                if self.last_out.is_some()
-                    && Btn::new(tr("Open folder", "Otevřít složku"))
-                        .icon(glyph::OPEN_FOLDER)
-                        .show(ui, &p)
-                        .clicked()
-                {
-                    acts.push(Action::OpenOutput);
-                }
-            });
-        });
+                    .render(&p, Self::on(cx, Action::Convert)),
+            );
+        }
+        f.child(buttons)
     }
 
     /// The bottom of the crop editor: the shapes on the left, the size and the buttons on the right.
-    fn crop_footer(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Action>) {
+    fn crop_footer(&self, ed: &Editor, cx: &Context<Self>) -> Div {
         let p = self.p;
-        let Some(ed) = &mut self.editor else { return };
-        ui.horizontal(|ui| {
-            ui.set_min_height(32.0);
-            ui.add_enabled_ui(!ed.loading() && ed.error.is_none(), |ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                for r in Ratio::ALL {
-                    let b = Btn::new(r.label());
-                    let b = if ed.ratio == r { b.accent() } else { b };
-                    if b.show(ui, &p).clicked() {
-                        ed.set_ratio(r);
-                    }
-                }
-                ui.add_space(4.0);
-                let tip = tr(
+        let ready = !ed.loading() && ed.error.is_none();
+        let mut shapes = div().flex().flex_row().items_center().gap(px(4.0));
+        for r in Ratio::ALL {
+            let b = Btn::new(SharedString::from(format!("ratio-{}", r.label())), r.label())
+                .enabled(ready);
+            let b = if ed.ratio == r { b.accent() } else { b };
+            shapes = shapes.child(b.render(&p, Self::on(cx, Action::CropRatio(r))));
+        }
+        shapes = shapes.child(div().w(px(4.0))).child(
+            Btn::new("turn", "")
+                .icon(glyph::ROTATE)
+                .enabled(ready && ed.ratio != Ratio::Free && ed.ratio != Ratio::R1x1)
+                .tip(tr(
                     "Turn the shape (landscape / portrait)",
                     "Otočit tvar (na šířku / na výšku)",
-                );
-                if Btn::new("")
-                    .icon(glyph::ROTATE)
-                    .enabled(ed.ratio != Ratio::Free && ed.ratio != Ratio::R1x1)
-                    .tip(tip)
-                    .show(ui, &p)
-                    .clicked()
-                {
-                    ed.turn();
-                }
-                ui.add_space(12.0);
-                if !ed.loading() {
-                    let (w, h) = ed.pixels();
-                    ui.label(
-                        RichText::new(format!("{w} × {h} px"))
-                            .size(13.0)
-                            .color(p.text2),
-                    );
-                }
-            });
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if Btn::new(tr("Done", "Hotovo"))
+                ))
+                .render(&p, Self::on(cx, Action::CropTurn)),
+        );
+        if !ed.loading() {
+            let (w, h) = ed.pixels();
+            shapes = shapes
+                .child(div().w(px(12.0)))
+                .child(text(format!("{w} × {h} px"), 13.0, p.text2));
+        }
+        div()
+            .w_full()
+            .flex_none()
+            .px(px(28.0))
+            .pt(px(10.0))
+            .pb(px(16.0))
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.0))
+            .child(shapes)
+            .child(div().flex_1())
+            .child(
+                Btn::new("whole", tr("Whole photo", "Celá fotka"))
+                    .subtle()
+                    .enabled(!ed.loading())
+                    .render(&p, Self::on(cx, Action::CropReset)),
+            )
+            .child(
+                Btn::new("cancel", tr("Cancel", "Zrušit"))
+                    .render(&p, Self::on(cx, Action::CropClose)),
+            )
+            .child(
+                Btn::new("done", tr("Done", "Hotovo"))
                     .icon(glyph::CHECK)
                     .accent()
                     .enabled(ed.error.is_none())
-                    .show(ui, &p)
-                    .clicked()
-                {
-                    acts.push(Action::CropApply(None));
-                }
-                if Btn::new(tr("Cancel", "Zrušit")).show(ui, &p).clicked() {
-                    acts.push(Action::CropClose);
-                }
-                if Btn::new(tr("Whole photo", "Celá fotka"))
-                    .subtle()
-                    .enabled(!ed.loading())
-                    .show(ui, &p)
-                    .clicked()
-                {
-                    ed.reset();
-                }
-            });
-        });
+                    .render(&p, Self::on(cx, Action::CropApply(None))),
+            )
     }
 
-    /// "Photo extensions from Microsoft": as the page of the installer – what is missing, the links to the license terms,
-    /// the acceptance, then Install.
-    fn deps_dialog(&mut self, ctx: &egui::Context, acts: &mut Vec<Action>) {
-        let Some(m) = self.deps else { return };
+    /// The preview with the frame; the mouse moves the frame.
+    fn crop_area(&self, ed: &Editor, cx: &Context<Self>) -> Stateful<Div> {
         let p = self.p;
-        let frame = egui::Frame::new()
-            .fill(p.dialog)
-            .stroke(Stroke::new(1.0, p.card_stroke))
-            .corner_radius(8)
-            .shadow(ctx.global_style().visuals.window_shadow);
-        let width = 480.0;
-        let modal = egui::Modal::new(Id::unique("deps")).backdrop_color(p.smoke).frame(frame).show(ctx, |ui| {
-            ui.set_width(width);
-            ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-            egui::Frame::new().inner_margin(Margin { left: 24, right: 24, top: 22, bottom: 20 }).show(ui, |ui| {
-                ui.set_width(width - 48.0);
-                ui.label(RichText::new(tr("Photo extensions from Microsoft", "Rozšíření fotek od Microsoftu")).font(theme::semibold(20.0)).color(p.text));
-                ui.add_space(10.0);
-                let text = tr(
+        div()
+            .id("crop")
+            .flex_1()
+            .min_h_0()
+            .mx(px(28.0))
+            .bg(p.card)
+            .border_1()
+            .border_color(p.card_stroke)
+            .rounded(px(ui::CARD_RADIUS))
+            .overflow_hidden()
+            .child(ed.view(&p))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this: &mut Self, e: &MouseDownEvent, _, cx| {
+                    if let Some(ed) = &mut this.editor {
+                        ed.press(e.position);
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_drag(FrameDrag, |_, _, _, cx| cx.new(|_| ui::NoGhost))
+            .on_drag_move::<FrameDrag>(cx.listener(
+                |this: &mut Self, e: &DragMoveEvent<FrameDrag>, _, cx| {
+                    if let Some(ed) = &mut this.editor {
+                        ed.dragged(e.event.position);
+                        cx.notify();
+                    }
+                },
+            ))
+            .on_mouse_move(cx.listener(|this: &mut Self, e: &MouseMoveEvent, _, cx| {
+                if let Some(ed) = &mut this.editor
+                    && e.pressed_button.is_none()
+                    && ed.hover(e.position)
+                {
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this: &mut Self, e: &MouseUpEvent, _, cx| {
+                    if let Some(ed) = &mut this.editor {
+                        ed.release();
+                        ed.hover(e.position);
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this: &mut Self, _: &MouseUpEvent, _, cx| {
+                    if let Some(ed) = &mut this.editor {
+                        ed.release();
+                        cx.notify();
+                    }
+                }),
+            )
+    }
+
+    /// "Photo extensions from Microsoft": as the page of the installer – what is missing, the links to the license
+    /// terms, the acceptance, then Install.
+    fn deps_dialog(&self, cx: &Context<Self>) -> Option<Stateful<Div>> {
+        let m = self.deps?;
+        let p = self.p;
+        let mut body = div()
+            .px(px(24.0))
+            .pt(px(22.0))
+            .pb(px(20.0))
+            .flex()
+            .flex_col()
+            .child(ui::semibold(
+                tr("Photo extensions from Microsoft", "Rozšíření fotek od Microsoftu"),
+                20.0,
+                p.text,
+            ))
+            .child(div().h(px(10.0)))
+            .child(text(
+                tr(
                     "HEIC photos are read by Windows itself, with two free extensions. Without them HeMiPix converts everything but HEIC. Missing on this PC:",
                     "Fotky HEIC čte samotný Windows pomocí dvou bezplatných rozšíření. Bez nich HeMiPix převede vše kromě HEIC. V tomto počítači chybí:",
-                );
-                ui.add(egui::Label::new(RichText::new(text).size(14.0).color(p.text)).wrap());
-                ui.add_space(12.0);
-                for (name, link, missing) in [("HEIF Image Extensions", deps::HEIF_LICENSE, m.heif), ("HEVC Video Extensions", deps::HEVC_PAGE, m.hevc)] {
-                    if !missing {
-                        continue;
-                    }
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        ui.label(RichText::new(format!("•  {name}")).font(theme::semibold(14.0)).color(p.text));
-                        if ui.add(egui::Label::new(RichText::new(tr("license terms", "licenční podmínky")).size(14.0).color(p.accent_text).underline()).sense(egui::Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                            acts.push(Action::Open(link.into()));
-                        }
-                    });
-                    ui.add_space(6.0);
-                }
-                if m.heif {
-                    // winget accepts the terms of its "msstore" source for the user, which send the region to Microsoft
-                    let note = tr(
+                ),
+                14.0,
+                p.text,
+            ))
+            .child(div().h(px(12.0)));
+        for (i, (name, link, missing)) in [
+            ("HEIF Image Extensions", deps::HEIF_LICENSE, m.heif),
+            ("HEVC Video Extensions", deps::HEVC_PAGE, m.hevc),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if !missing {
+                continue;
+            }
+            body = body.child(
+                div()
+                    .pb(px(6.0))
+                    .flex()
+                    .flex_row()
+                    .gap(px(8.0))
+                    .child(ui::semibold(format!("•  {name}"), 14.0, p.text))
+                    .child(
+                        div()
+                            .id(("license", i))
+                            .cursor_pointer()
+                            .underline()
+                            .child(text(
+                                tr("license terms", "licenční podmínky"),
+                                14.0,
+                                p.accent_text,
+                            ))
+                            .on_click(Self::on(cx, Action::Open(link.into()))),
+                    ),
+            );
+        }
+        if m.heif {
+            // winget accepts the terms of its "msstore" source for the user, which send the region to Microsoft
+            body = body.child(
+                text(
+                    tr(
                         "HEIF is installed by winget from the Microsoft Store (which receives your region).",
                         "HEIF nainstaluje winget z Microsoft Storu (ten dostane tvůj region).",
-                    );
-                    ui.add(egui::Label::new(RichText::new(note).size(13.0).color(p.text2)).wrap());
-                    ui.add_space(6.0);
-                }
-                ui.add_space(8.0);
-                if self.deps_installing {
-                    ui.horizontal(|ui| {
-                        ui.add(egui::Spinner::new().size(16.0).color(p.accent_text));
-                        ui.add_space(8.0);
-                        let wait = tr("Installing – if the Microsoft Store window opened, finish the installation there…", "Instaluji – pokud se otevřelo okno Microsoft Storu, dokonči v něm instalaci…");
-                        ui.add(egui::Label::new(RichText::new(wait).size(13.0).color(p.text2)).wrap());
-                    });
-                } else if checkbox(ui, &p, self.deps_accept, tr("I accept the license terms and want them installed", "Souhlasím s licenčními podmínkami a chci je nainstalovat")).clicked() {
-                    self.deps_accept = !self.deps_accept;
-                }
-            });
-            egui::Frame::new().fill(p.dialog_foot).corner_radius(egui::CornerRadius { nw: 0, ne: 0, sw: 8, se: 8 }).inner_margin(Margin::same(24)).show(ui, |ui| {
-                ui.set_width(width - 48.0);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    let half = (width - 48.0 - 8.0) / 2.0;
-                    let install = Btn::new(tr("Install", "Nainstalovat")).accent().width(half).enabled(self.deps_accept && !self.deps_installing);
-                    if install.show(ui, &p).clicked() {
-                        acts.push(Action::InstallDeps);
-                    }
-                    let close = if self.deps_installing { tr("Close", "Zavřít") } else { tr("Not now", "Teď ne") };
-                    if Btn::new(close).width(half).show(ui, &p).clicked() {
-                        acts.push(Action::CloseDeps);
-                    }
-                });
-            });
-        });
-        if modal.should_close() && !self.deps_installing {
-            acts.push(Action::CloseDeps);
+                    ),
+                    13.0,
+                    p.text2,
+                )
+                .pb(px(6.0)),
+            );
         }
+        body = body.child(div().h(px(8.0)));
+        body = if self.deps_installing {
+            body.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(ui::spinner(&p, 16.0))
+                    .child(text(
+                        tr(
+                            "Installing – if the Microsoft Store window opened, finish the installation there…",
+                            "Instaluji – pokud se otevřelo okno Microsoft Storu, dokonči v něm instalaci…",
+                        ),
+                        13.0,
+                        p.text2,
+                    )),
+            )
+        } else {
+            body.child(ui::checkbox(
+                "accept",
+                &p,
+                self.deps_accept,
+                tr(
+                    "I accept the license terms and want them installed",
+                    "Souhlasím s licenčními podmínkami a chci je nainstalovat",
+                ),
+                Self::on(cx, Action::ToggleAccept),
+            ))
+        };
+        let close = if self.deps_installing {
+            tr("Close", "Zavřít")
+        } else {
+            tr("Not now", "Teď ne")
+        };
+        Some(
+            div()
+                .id("smoke")
+                .absolute()
+                .inset_0()
+                .bg(p.smoke)
+                .occlude()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .id("dialog")
+                        .w(px(480.0))
+                        .max_w(relative(0.9))
+                        .bg(p.dialog)
+                        .border_1()
+                        .border_color(p.card_stroke)
+                        .rounded(px(ui::CONTROL_RADIUS))
+                        .shadow_xl()
+                        .flex()
+                        .flex_col()
+                        .child(body)
+                        .child(
+                            div()
+                                .bg(p.dialog_foot)
+                                .rounded_b(px(ui::CONTROL_RADIUS))
+                                .p(px(24.0))
+                                .flex()
+                                .flex_row()
+                                .gap(px(8.0))
+                                .child(
+                                    Btn::new("install", tr("Install", "Nainstalovat"))
+                                        .accent()
+                                        .enabled(self.deps_accept && !self.deps_installing)
+                                        .render(&p, Self::on(cx, Action::InstallDeps))
+                                        .flex_1(),
+                                )
+                                .child(
+                                    Btn::new("not-now", close)
+                                        .render(&p, Self::on(cx, Action::CloseDeps))
+                                        .flex_1(),
+                                ),
+                        ),
+                ),
+        )
     }
 
-    fn drop_overlay(&self, ctx: &egui::Context) {
-        if !ctx.input(|i| !i.raw.hovered_files.is_empty())
-            || self.run.is_some()
-            || self.editor.is_some()
-        {
-            return;
-        }
+    /// While files are dragged over the window: a frame in the accent color and "Drop the photos here".
+    fn drop_overlay(&self) -> Div {
         let p = self.p;
-        let painter = ctx.layer_painter(LayerId::new(Order::Foreground, Id::unique("drop")));
-        let r = ctx.content_rect().shrink(14.0);
-        painter.rect_filled(r, CARD_RADIUS, p.bg.gamma_multiply(0.94));
-        painter.rect_stroke(
-            r,
-            CARD_RADIUS,
-            Stroke::new(2.0, p.accent),
-            StrokeKind::Inside,
-        );
-        painter.text(
-            r.center() - vec2(0.0, 22.0),
-            Align2::CENTER_CENTER,
-            glyph::PHOTO,
-            theme::icon(36.0),
-            p.accent_text,
-        );
-        painter.text(
-            r.center() + vec2(0.0, 22.0),
-            Align2::CENTER_CENTER,
-            tr("Drop the photos here", "Pusť fotky sem"),
-            theme::semibold(20.0),
-            p.text,
-        );
+        div()
+            .absolute()
+            .inset(px(14.0))
+            .invisible()
+            .drag_over::<ExternalPaths>(|s, _, _, _| s.visible())
+            .rounded(px(ui::CARD_RADIUS))
+            .bg(p.bg.alpha(0xF0))
+            .border_2()
+            .border_color(p.accent)
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(14.0))
+            .child(ui::glyph_el(glyph::PHOTO, 36.0, p.accent_text))
+            .child(ui::semibold(
+                tr("Drop the photos here", "Pusť fotky sem"),
+                20.0,
+                p.text,
+            ))
     }
 
-    fn act(&mut self, ctx: &egui::Context, acts: Vec<Action>) {
+    fn act(&mut self, acts: Vec<Action>, window: &mut Window, cx: &mut Context<Self>) {
         for a in acts {
             match a {
                 Action::SetLook(l) => {
@@ -1700,15 +1875,16 @@ impl HeMiPixApp {
                     self.theme_checked = Instant::now()
                         .checked_sub(Duration::from_secs(5))
                         .unwrap_or_else(Instant::now);
+                    self.follow_theme(cx);
                 }
                 Action::AddFiles => {
-                    if let Some(f) = self.pick_files() {
+                    if let Some(f) = self.pick_files(window) {
                         self.add(f);
                     }
                 }
                 Action::AddFolder => {
                     if let Some(d) = self
-                        .pick_folder(tr("Choose a folder with photos", "Vyber složku s fotkami"))
+                        .pick_folder(window, tr("Choose a folder with photos", "Vyber složku s fotkami"))
                     {
                         self.add(vec![d]);
                     }
@@ -1722,14 +1898,14 @@ impl HeMiPixApp {
                     self.items.clear();
                     self.last_out = None;
                 }
-                Action::Convert => self.start(ctx),
+                Action::Convert => self.start(),
                 Action::Stop => {
                     if let Some(r) = &self.run {
                         r.stop.store(true, Ordering::Relaxed);
                     }
                 }
                 Action::PickOutput => {
-                    if let Some(d) = self.pick_folder(tr(
+                    if let Some(d) = self.pick_folder(window, tr(
                         "Choose the folder for the new files",
                         "Vyber složku pro nové soubory",
                     )) {
@@ -1818,7 +1994,12 @@ impl HeMiPixApp {
                         self.toast(t.replace("{e}", &e.to_string()), Tone::Critical);
                     }
                 }
-                Action::About(on) => self.about = on,
+                Action::About(on) => {
+                    self.about = on;
+                    self.dropdown = None;
+                }
+                Action::Dropdown(which) => self.dropdown = which,
+                Action::ToggleAccept => self.deps_accept = !self.deps_accept,
                 Action::Open(t) => self.open_target(&t),
                 Action::Launcher => {
                     if let Err(e) = crate::launcher::open() {
@@ -1843,19 +2024,19 @@ impl HeMiPixApp {
                         heif: true,
                         hevc: true,
                     });
-                    self.check_deps(ctx);
+                    self.check_deps();
                 }
                 Action::InstallDeps => {
                     if let Some(m) = self.deps {
                         self.deps_installing = true;
-                        let (tx, ctx) = (self.deps_tx.clone(), ctx.clone());
+                        let tx = self.deps_tx.clone();
                         std::thread::spawn(move || {
                             deps::install(m);
                             // the Store installs in the background: looked again for two minutes
                             for _ in 0..24 {
                                 let now = deps::check();
                                 let _ = tx.send(now);
-                                ctx.request_repaint();
+                                DIRTY.store(true, Ordering::Relaxed);
                                 if !now.any() {
                                     break;
                                 }
@@ -1868,7 +2049,7 @@ impl HeMiPixApp {
                     self.deps = None;
                     self.deps_installing = false;
                 }
-                Action::Crop(i) => self.open_editor(ctx, i),
+                Action::Crop(i) => self.open_editor(i),
                 Action::CropApply(next) => {
                     if let Some(ed) = self.editor.take()
                         && ed.error.is_none()
@@ -1885,163 +2066,179 @@ impl HeMiPixApp {
                         }
                     }
                     if let Some(n) = next {
-                        self.open_editor(ctx, n);
+                        self.open_editor(n);
                     }
                 }
                 Action::CropClose => self.editor = None,
+                Action::CropRatio(r) => {
+                    if let Some(ed) = &mut self.editor {
+                        ed.set_ratio(r);
+                    }
+                }
+                Action::CropTurn => {
+                    if let Some(ed) = &mut self.editor {
+                        ed.turn();
+                    }
+                }
+                Action::CropReset => {
+                    if let Some(ed) = &mut self.editor {
+                        ed.reset();
+                    }
+                }
             }
         }
+        cx.notify();
     }
 }
 
-impl eframe::App for HeMiPixApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        // another HeMi app switched the shared language: this app's setting follows it
-        if self.look.language != crate::i18n::choice() {
-            self.look.language = crate::i18n::choice();
-            let _ = self.look.save();
-        }
-        let ctx = ui.ctx().clone();
-        self.poll(&ctx);
-        self.follow_theme(&ctx);
-        ctx.request_repaint_after(Duration::from_millis(500));
-
-        // photos dropped from File Explorer, and photos other starts of HeMiPix left (File Explorer item)
-        let dropped: Vec<PathBuf> = ctx.input(|i| {
-            i.raw
-                .dropped_files
-                .iter()
-                .map(|f| f.path().to_path_buf())
-                .collect()
-        });
-        if !dropped.is_empty() && self.run.is_none() && self.editor.is_none() {
-            self.add(dropped);
-        }
-        if self.inbox_checked.elapsed() >= Duration::from_millis(400) && self.run.is_none() {
-            self.inbox_checked = Instant::now();
-            let sent = crate::inbox::take();
-            if !sent.is_empty() {
-                self.add(sent);
-            }
-        }
-        // the crop editor: Enter keeps the frame, Esc leaves it
-        if self.editor.is_some() {
-            let (enter, esc) = ctx.input(|i| {
-                (
-                    i.key_pressed(egui::Key::Enter),
-                    i.key_pressed(egui::Key::Escape),
-                )
-            });
-            if esc {
-                self.editor = None;
-            } else if enter {
-                self.act(&ctx, vec![Action::CropApply(None)]);
-            }
-        }
-
-        let bg = self.backdrop();
-        let mut acts = Vec::new();
-        egui::Panel::top("header")
-            .frame(egui::Frame::new().fill(bg).inner_margin(Margin {
-                left: 28,
-                right: 28,
-                top: 14,
-                bottom: 14,
-            }))
-            .show_separator_line(false)
-            .show(ui, |ui| self.header(ui, &mut acts));
-        if self.editor.is_some() {
-            egui::Panel::bottom("crop-footer")
-                .frame(egui::Frame::new().fill(bg).inner_margin(Margin {
-                    left: 28,
-                    right: 28,
-                    top: 10,
-                    bottom: 16,
-                }))
-                .show_separator_line(false)
-                .show(ui, |ui| self.crop_footer(ui, &mut acts));
-            egui::CentralPanel::default()
-                .frame(egui::Frame::new().fill(bg).inner_margin(Margin {
-                    left: 28,
-                    right: 28,
-                    top: 0,
-                    bottom: 0,
-                }))
-                .show(ui, |ui| {
-                    let p = self.p;
-                    egui::Frame::new()
-                        .fill(p.card)
-                        .stroke(Stroke::new(1.0, p.card_stroke))
-                        .corner_radius(CARD_RADIUS)
-                        .show(ui, |ui| {
-                            ui.set_min_size(ui.available_size());
-                            if let Some(ed) = &mut self.editor {
-                                ed.show(ui, &p);
+impl Render for HeMiPixApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.p;
+        let header = div()
+            .px(px(28.0))
+            .pt(px(14.0))
+            .pb(px(14.0))
+            .child(self.header(cx));
+        let mut root = div()
+            .id("root")
+            .track_focus(&self.focus)
+            .size_full()
+            .relative()
+            .flex()
+            .flex_col()
+            .font_family(fonts().body)
+            .text_color(p.text)
+            .when(!theme::mica(), |d| d.bg(p.bg))
+            .on_key_down(
+                cx.listener(|this: &mut Self, e: &KeyDownEvent, window, cx| {
+                    match e.keystroke.key.as_str() {
+                        "escape" => {
+                            if this.deps.is_some() && !this.deps_installing {
+                                this.act(vec![Action::CloseDeps], window, cx);
+                            } else if this.dropdown.is_some() {
+                                this.act(vec![Action::Dropdown(None)], window, cx);
+                            } else if this.editor.is_some() {
+                                this.act(vec![Action::CropClose], window, cx);
+                            } else if this.about {
+                                this.act(vec![Action::About(false)], window, cx);
                             }
-                        });
-                });
+                        }
+                        // the crop editor: Enter keeps the frame
+                        "enter" if this.editor.is_some() && this.deps.is_none() => {
+                            this.act(vec![Action::CropApply(None)], window, cx);
+                        }
+                        _ => {}
+                    }
+                }),
+            )
+            // photos dropped from File Explorer
+            .on_drop(
+                cx.listener(|this: &mut Self, paths: &ExternalPaths, window, cx| {
+                    if this.run.is_none() && this.editor.is_none() {
+                        this.add(paths.paths().to_vec());
+                        window.activate_window();
+                        cx.notify();
+                    }
+                }),
+            )
+            .child(header);
+        if let Some(ed) = &self.editor {
+            root = root
+                .child(self.crop_area(ed, cx))
+                .child(self.crop_footer(ed, cx));
         } else if self.about {
-            egui::CentralPanel::default()
-                .frame(egui::Frame::new().fill(bg).inner_margin(Margin {
-                    left: 28,
-                    right: 28,
-                    top: 0,
-                    bottom: 4,
-                }))
-                .show(ui, |ui| {
-                    egui::ScrollArea::vertical().show(ui, |ui| self.about_page(ui, &mut acts));
-                });
+            // more than fits a small window: the settings scroll
+            root = root.child(
+                div()
+                    .id("about")
+                    .flex_1()
+                    .min_h_0()
+                    .px(px(28.0))
+                    .overflow_y_scrollbar()
+                    .child(self.about_page(cx).pb(px(24.0))),
+            );
         } else {
-            egui::Panel::bottom("footer")
-                .frame(egui::Frame::new().fill(bg).inner_margin(Margin {
-                    left: 28,
-                    right: 28,
-                    top: 10,
-                    bottom: 16,
-                }))
-                .show_separator_line(false)
-                .show(ui, |ui| self.footer(ui, &mut acts));
-            egui::Panel::right("settings")
-                .exact_size(374.0)
-                .resizable(false)
-                .frame(egui::Frame::new().fill(bg).inner_margin(Margin {
-                    left: 8,
-                    right: 14,
-                    top: 0,
-                    bottom: 4,
-                }))
-                .show_separator_line(false)
-                .show(ui, |ui| {
-                    egui::ScrollArea::vertical()
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            egui::Frame::new()
-                                .inner_margin(Margin {
-                                    left: 0,
-                                    right: 14,
-                                    top: 0,
-                                    bottom: 8,
-                                })
-                                .show(ui, |ui| self.settings(ui, &mut acts));
-                        });
-                });
-            egui::CentralPanel::default()
-                .frame(egui::Frame::new().fill(bg).inner_margin(Margin {
-                    left: 28,
-                    right: 20,
-                    top: 0,
-                    bottom: 4,
-                }))
-                .show(ui, |ui| self.list(ui, &mut acts));
+            root = root
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .flex()
+                        .flex_row()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .h_full()
+                                .pl(px(28.0))
+                                .pr(px(20.0))
+                                .pb(px(4.0))
+                                .child(self.list(cx)),
+                        )
+                        .child(
+                            div()
+                                .id("settings")
+                                .flex_none()
+                                .w(px(374.0))
+                                .h_full()
+                                .overflow_y_scrollbar()
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .w_full()
+                                        .pl(px(8.0))
+                                        .pr(px(28.0))
+                                        .pb(px(8.0))
+                                        .child(self.settings(window, cx)),
+                                ),
+                        ),
+                )
+                .child(self.footer(cx));
         }
-        self.drop_overlay(&ctx);
-        self.deps_dialog(&ctx, &mut acts);
-        self.act(&ctx, acts);
+        let toast = self.toast.as_ref().map(|t| {
+            ui::toast(
+                &p,
+                t.tone,
+                &t.text,
+                64.0,
+                Self::on(cx, Action::DismissToast),
+            )
+        });
+        root.children(toast)
+            .when(self.run.is_none() && self.editor.is_none(), |d| {
+                d.child(self.drop_overlay())
+            })
+            .children(self.deps_dialog(cx))
     }
+}
 
-    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        self.backdrop().to_normalized_gamma_f32()
+/// The window of Windows behind the GPUI window (for the title bar).
+fn window_hwnd(window: &Window) -> isize {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match HasWindowHandle::window_handle(window).map(|h| h.as_raw()) {
+        Ok(RawWindowHandle::Win32(w)) => w.hwnd.get(),
+        _ => 0,
     }
+}
+
+/// The light or dark theme of the components (tooltips, the spinner, the scroll bars) with the palette.
+fn apply_component_theme(p: &Palette, cx: &mut App) {
+    use gpui_kit::component::theme::{Theme, ThemeMode};
+    Theme::change(
+        if p.light {
+            ThemeMode::Light
+        } else {
+            ThemeMode::Dark
+        },
+        None,
+        cx,
+    );
+}
+
+/// Unused colors of the palette are still part of the look of the other HeMi apps.
+#[allow(dead_code)]
+fn _palette_colors(p: &Palette) -> [Color32; 2] {
+    [p.info_bg, p.control_disabled]
 }
 
 // ---------------------------------------------------------------------- helpers
@@ -2136,25 +2333,4 @@ fn show_in_explorer(file: &Path) -> std::io::Result<()> {
         .arg(format!("/select,{}", file.display()))
         .spawn()
         .map(drop)
-}
-
-/// The window as the owner of the file dialogs.
-struct Parent(isize);
-
-impl HasWindowHandle for Parent {
-    fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
-        let hwnd = std::num::NonZeroIsize::new(self.0).ok_or(HandleError::Unavailable)?;
-        let raw = RawWindowHandle::Win32(raw_window_handle::Win32WindowHandle::new(hwnd));
-        // SAFETY: the handle is the main window of this app, which outlives the modal file dialog that borrows it.
-        Ok(unsafe { WindowHandle::borrow_raw(raw) })
-    }
-}
-
-impl HasDisplayHandle for Parent {
-    fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
-        // SAFETY: a Windows display handle holds no pointer; it is valid for as long as the process runs.
-        Ok(unsafe {
-            DisplayHandle::borrow_raw(RawDisplayHandle::Windows(WindowsDisplayHandle::new()))
-        })
-    }
 }

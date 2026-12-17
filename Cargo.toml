@@ -10,7 +10,9 @@ name = "HeMiPix"
 path = "src/main.rs"
 
 [dependencies]
-eframe = { version = "0.37.0", default-features = false, features = ["default_fonts", "glow"] }
+gpui-kit = "1"
+image = { version = "0.25.1", default-features = false }
+smallvec = "1.6"
 rfd = "0.18.0"
 raw-window-handle = "0.6.2"
 kamadak-exif = "0.6"
